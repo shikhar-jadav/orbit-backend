@@ -89,6 +89,12 @@ from memory_store import (
     active_memory_store_var,
     active_bot_id_var,
 )
+from bot_runtime import (
+    BotExecutionContext,
+    BotRuntime,
+    active_bot_execution_context_var,
+    resolve_bot_runtime,
+)
 from proactive_engine import (
     ProactiveStore,
     ProactiveEngine,
@@ -311,6 +317,46 @@ def _workspace_id_for_thread(thread_id: str, current_user: Dict[str, Any]) -> st
         if bot:
             return f"bot_{bot['id']}"
     return str(thread_id)
+
+
+def _resolve_bot_execution_context(
+    user_id: str,
+    thread_id: Optional[str],
+) -> tuple[Optional[BotRuntime], BotExecutionContext]:
+    """Resolve bot runtime, workspace, and memory namespace for an agent execution path."""
+    bot_runtime = resolve_bot_runtime(bot_store, str(user_id), str(thread_id) if thread_id else None)
+    exec_ctx = BotExecutionContext.create(
+        user_id=str(user_id),
+        bot_runtime=bot_runtime,
+        thread_id=str(thread_id) if thread_id else None,
+    )
+    active_user_id_var.set(exec_ctx.user_id)
+    active_memory_store_var.set(memory_store)
+    active_proactive_store_var.set(proactive_store)
+    active_bot_id_var.set(exec_ctx.bot_id)
+    active_thread_id_var.set(exec_ctx.workspace_id)
+    active_bot_execution_context_var.set(exec_ctx)
+    return bot_runtime, exec_ctx
+
+
+def _bot_run_kwargs(
+    bot_runtime: Optional[BotRuntime],
+    thread_id: Optional[str],
+) -> Dict[str, Any]:
+    """Return consistent bot runtime arguments for agent.astream_run callers."""
+    if bot_runtime is None:
+        return {"thread_id": str(thread_id) if thread_id else None}
+    return {
+        "bot_id": bot_runtime.bot_id,
+        "bot_name": bot_runtime.name,
+        "bot_description": bot_runtime.description,
+        "bot_instructions": bot_runtime.instructions,
+        "bot_personality": bot_runtime.personality,
+        "bot_capabilities": bot_runtime.capabilities,
+        "bot_system_prompt": bot_runtime.system_prompt,
+        "thread_id": str(thread_id) if thread_id else None,
+        "bot_runtime": bot_runtime,
+    }
 
 
 def _require_owned_thread(thread_id: str, current_user: Dict[str, Any]) -> None:
@@ -1452,10 +1498,11 @@ async def upload_attachment(
         _get_object_storage().delete(storage_name)
         raise
 
-    # Also place uploaded file into the thread workspace's read-only 'inputs/' directory
+    # Also place uploaded file into the thread/bot workspace's read-only 'inputs/' directory
     try:
         from workspace import save_upload_to_workspace_inputs
-        save_upload_to_workspace_inputs(thread_id, filename, bytes(content))
+        workspace_id = _workspace_id_for_thread(thread_id, current_user)
+        save_upload_to_workspace_inputs(workspace_id, filename, bytes(content))
     except Exception as save_err:
         print(f"[Upload] Warning: failed to save to workspace inputs: {save_err}")
 
@@ -5654,17 +5701,7 @@ async def agui_endpoint(
     if existing_any is None:
         chat_store.create_thread(thread_id=thread_id, user_id=user_id)
     thread = chat_store.get_thread(thread_id, user_id=user_id)
-    bot_config = (
-        bot_store.get_bot_for_thread(str(user_id), str(thread_id))
-        if bot_store is not None else None
-    )
-    active_user_id_var.set(user_id)
-    active_memory_store_var.set(memory_store)
-    active_proactive_store_var.set(proactive_store)
-    active_bot_id_var.set(str(bot_config["id"]) if bot_config else None)
-    active_thread_id_var.set(
-        f"bot_{bot_config['id']}" if bot_config else str(thread_id)
-    )
+    bot_runtime, _exec_ctx = _resolve_bot_execution_context(user_id, thread_id)
 
     history = agent.get_thread_history(thread_id)
     if not history:
@@ -5672,9 +5709,7 @@ async def agui_endpoint(
 
     user_message_record = chat_store.add_message(thread_id, "user", user_message)
     agent.save_user_checkpoint(thread_id, user_message)
-    active_thread_id_var.set(
-        f"bot_{bot_config['id']}" if bot_config else str(thread_id)
-    )
+    active_thread_id_var.set(_exec_ctx.workspace_id)
     settings = chat_store.get_settings(user_id=user_id)
     target_model = settings["model"]
     target_provider_index = settings["provider_index"]
@@ -5709,11 +5744,7 @@ async def agui_endpoint(
                 chat_store=chat_store,
                 active_interrupts=ACTIVE_CHAT_INTERRUPTS,
                 active_interrupt_owners=ACTIVE_CHAT_INTERRUPT_OWNERS,
-                bot_id=str(bot_config["id"]) if bot_config else None,
-                bot_name=str(bot_config["name"]) if bot_config else None,
-                bot_instructions=str(bot_config["instructions"]) if bot_config else None,
-                bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
-                bot_capabilities=bot_config.get("capabilities") or {} if bot_config else None,
+                **_bot_run_kwargs(bot_runtime, thread_id),
             ):
                 event_type = event.get("type")
                 data = event.get("data", {})
@@ -6376,17 +6407,9 @@ async def chat_endpoint(
         raise HTTPException(status_code=500, detail="Agent is not initialized. Check .env")
 
     user_id = current_user["user_id"]
-    bot_config = (
-        bot_store.get_bot_for_thread(str(user_id), str(request.thread_id))
-        if bot_store is not None and request.thread_id else None
-    )
-    active_user_id_var.set(user_id)
-    active_memory_store_var.set(memory_store)
-    active_proactive_store_var.set(proactive_store)
-    active_bot_id_var.set(str(bot_config["id"]) if bot_config else None)
-    active_thread_id_var.set(
-        f"bot_{bot_config['id']}" if bot_config else (request.thread_id or "default")
-    )
+    if request.thread_id:
+        _require_owned_thread(request.thread_id, current_user)
+    bot_runtime, _exec_ctx = _resolve_bot_execution_context(user_id, request.thread_id)
     settings = chat_store.get_settings(user_id=user_id)
     target_model = request.model or settings["model"]
     target_provider_index = (
@@ -6394,8 +6417,6 @@ async def chat_endpoint(
         if request.provider_index is not None
         else settings["provider_index"]
     )
-    if request.thread_id and not bot_config:
-        active_thread_id_var.set(request.thread_id)
 
     response_chunks: List[str] = []
     final_content = ""
@@ -6410,11 +6431,7 @@ async def chat_endpoint(
             target_user_id=user_id,
             chat_store=chat_store,
             active_interrupts=None,
-            bot_id=str(bot_config["id"]) if bot_config else None,
-            bot_name=str(bot_config["name"]) if bot_config else None,
-            bot_instructions=str(bot_config["instructions"]) if bot_config else None,
-            bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
-            bot_capabilities=bot_config.get("capabilities") or {} if bot_config else None,
+            **_bot_run_kwargs(bot_runtime, request.thread_id),
         ):
             etype = event.get("type")
             edata = event.get("data", {})
@@ -6564,15 +6581,9 @@ async def chat_stream_endpoint(
 
     user_id = current_user["user_id"]
     thread_id = request.thread_id
-    bot_config = (
-        bot_store.get_bot_for_thread(str(user_id), str(thread_id))
-        if bot_store is not None and thread_id else None
-    )
-    active_user_id_var.set(user_id)
-    active_memory_store_var.set(memory_store)
-    active_proactive_store_var.set(proactive_store)
-    active_bot_id_var.set(str(bot_config["id"]) if bot_config else None)
-    active_thread_id_var.set(f"bot_{bot_config['id']}" if bot_config else (thread_id or "default"))
+    if thread_id:
+        _require_owned_thread(thread_id, current_user)
+    bot_runtime, _exec_ctx = _resolve_bot_execution_context(user_id, thread_id)
     user_message_record = None
     user_message = request.message.strip() or "Please review the attached files."
     attachments: list[dict[str, Any]] = []
@@ -6624,8 +6635,7 @@ async def chat_stream_endpoint(
         if request.provider_index is not None
         else settings["provider_index"]
     )
-    if request.thread_id and not bot_config:
-        active_thread_id_var.set(request.thread_id)
+    active_thread_id_var.set(_exec_ctx.workspace_id)
 
     async def event_generator():
         collected_tools: list[dict[str, Any]] = []
@@ -6640,11 +6650,7 @@ async def chat_stream_endpoint(
                 chat_store=chat_store,
                 active_interrupts=ACTIVE_CHAT_INTERRUPTS,
                 active_interrupt_owners=ACTIVE_CHAT_INTERRUPT_OWNERS,
-                bot_id=str(bot_config["id"]) if bot_config else None,
-                bot_name=str(bot_config["name"]) if bot_config else None,
-                bot_instructions=str(bot_config["instructions"]) if bot_config else None,
-                bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
-                bot_capabilities=bot_config.get("capabilities") or {} if bot_config else None,
+                **_bot_run_kwargs(bot_runtime, thread_id),
             ):
                 event_type = event.get("type")
                 data = event.get("data", {})
@@ -6807,17 +6813,7 @@ async def regenerate_chat_endpoint(
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
     user_id = current_user["user_id"]
     thread = _get_owned_thread_or_404(request.thread_id, current_user)
-    bot_config = (
-        bot_store.get_bot_for_thread(str(user_id), str(request.thread_id))
-        if bot_store is not None else None
-    )
-    active_user_id_var.set(user_id)
-    active_memory_store_var.set(memory_store)
-    active_proactive_store_var.set(proactive_store)
-    active_bot_id_var.set(str(bot_config["id"]) if bot_config else None)
-    active_thread_id_var.set(
-        f"bot_{bot_config['id']}" if bot_config else str(request.thread_id)
-    )
+    bot_runtime, _exec_ctx = _resolve_bot_execution_context(user_id, request.thread_id)
     try:
         turn_context = chat_store.get_turn_context(
             request.thread_id, request.user_message_id
@@ -6881,11 +6877,7 @@ async def regenerate_chat_endpoint(
                 chat_store=chat_store,
                 active_interrupts=ACTIVE_CHAT_INTERRUPTS,
                 active_interrupt_owners=ACTIVE_CHAT_INTERRUPT_OWNERS,
-                bot_id=str(bot_config["id"]) if bot_config else None,
-                bot_name=str(bot_config["name"]) if bot_config else None,
-                bot_instructions=str(bot_config["instructions"]) if bot_config else None,
-                bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
-                bot_capabilities=bot_config.get("capabilities") or {} if bot_config else None,
+                **_bot_run_kwargs(bot_runtime, request.thread_id),
             ):
                 event_type = event.get("type")
                 data = event.get("data", {})

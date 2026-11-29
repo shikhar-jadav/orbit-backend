@@ -27,77 +27,14 @@ from config_manager import RoundRobinProviderManager, ProviderConfig
 from tools import AGENT_TOOLS, ALL_AGENT_TOOLS, WORKSPACE_AGENT_TOOLS
 import policy_engine
 from mcp_tool_search import get_cached_sanitized_schema, rank_mcp_tools, validate_mcp_tool_args
-
-
-@dataclass(frozen=True)
-class BotRuntime:
-    """Isolated runtime identity and namespaces for one user-owned bot."""
-
-    bot_id: str
-    name: str
-    description: str = ""
-    instructions: str = ""
-    personality: str = ""
-    capabilities: Dict[str, Any] = field(default_factory=dict)
-
-    @classmethod
-    def from_fields(
-        cls,
-        bot_id: str,
-        name: Optional[str],
-        description: Optional[str],
-        instructions: Optional[str],
-        personality: Optional[str],
-        capabilities: Optional[Dict[str, Any]],
-    ) -> "BotRuntime":
-        safe_name = " ".join(
-            str(name or "Custom Assistant").replace("<", "").replace(">", "").split()
-        )[:60] or "Custom Assistant"
-        return cls(
-            bot_id=str(bot_id),
-            name=safe_name,
-            description=str(description or "").strip()[:240],
-            instructions=str(instructions or "").strip()[:12000],
-            personality=str(personality or "").strip()[:4000],
-            capabilities=capabilities if isinstance(capabilities, dict) else {},
-        )
-
-    def memory_owner(self, user_id: Optional[str]) -> Optional[str]:
-        return f"{user_id}:bot:{self.bot_id}" if user_id else None
-
-    @property
-    def workspace_id(self) -> str:
-        # Shared by this bot's sessions, but isolated from the user's default
-        # workspace and every other bot's workspace.
-        return f"bot_{self.bot_id}"
-
-    def build_system_prompt(self) -> str:
-        sections = [
-            "<bot_identity>",
-            f"You are {self.name}, an independent AI assistant operating on the Orbit platform.",
-            "Orbit is the host platform and execution infrastructure, not your identity.",
-            "Your role is defined by this bot profile. Do not identify yourself as Orbit.",
-            "Use only this bot's assigned memory, workspace, skills, connectors, and conversation context.",
-            "Never claim access to another bot's private files, memory, or sessions.",
-            "</bot_identity>",
-        ]
-        if self.description:
-            sections.extend(["<bot_description>", self.description, "</bot_description>"])
-        if self.instructions:
-            sections.extend([
-                "<bot_standing_instructions>",
-                self.instructions,
-                "</bot_standing_instructions>",
-            ])
-        if self.personality:
-            sections.extend([
-                "<bot_personality>",
-                self.personality,
-                "</bot_personality>",
-            ])
-        return "\n\n".join(sections)
-
-
+from bot_runtime import (
+    BotExecutionContext,
+    BotRuntime,
+    activate_execution_context,
+    assemble_agent_messages,
+    build_platform_context,
+    load_bot_workspace_context,
+)
 
 def _start_action_approval(
     *,
@@ -765,9 +702,13 @@ class ReActAgent:
         force_approval: bool = False,
         bot_id: Optional[str] = None,
         bot_name: Optional[str] = None,
+        bot_description: Optional[str] = None,
         bot_instructions: Optional[str] = None,
         bot_personality: Optional[str] = None,
         bot_capabilities: Optional[Dict[str, Any]] = None,
+        bot_system_prompt: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        bot_runtime: Optional[BotRuntime] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Asynchronously streams tokens and tool execution events for SSE.
@@ -781,1197 +722,1180 @@ class ReActAgent:
             - {"type": "done", "data": {"content": "...", "provider": {...}}}
             - {"type": "error", "data": {"error": "..."}}
         """
-        # Build an isolated bot runtime instead of mutating the shared Orbit prompt.
-        active_prompt = get_dynamic_system_prompt(self.system_prompt)
-        bot_runtime = (
-            BotRuntime.from_fields(
+        # Build an isolated bot runtime & execution context instead of mutating the shared Orbit prompt.
+        if bot_runtime is None and bot_id:
+            bot_runtime = BotRuntime.from_fields(
                 bot_id=bot_id,
                 name=bot_name,
                 description=bot_description,
                 instructions=bot_instructions,
                 personality=bot_personality,
                 capabilities=bot_capabilities,
+                user_id=target_user_id,
+                system_prompt=bot_system_prompt,
             )
-            if bot_id else None
+        active_prompt = build_platform_context(
+            get_dynamic_system_prompt(self.system_prompt),
+            is_bot=bot_runtime is not None,
         )
-        memory_user_id = (
-            bot_runtime.memory_owner(target_user_id)
-            if bot_runtime else target_user_id
+        exec_ctx = BotExecutionContext.create(
+            user_id=target_user_id,
+            bot_runtime=bot_runtime,
+            thread_id=thread_id,
         )
+        memory_user_id = exec_ctx.memory_namespace
         capability_config = bot_runtime.capabilities if bot_runtime else {}
         bot_scoped = bot_runtime is not None
         runtime_context: List[str] = []
-        if bot_runtime:
-            host_identity = (
-                "<identity>\n"
-                "Orbit is the host platform providing secure runtime, tools, and execution infrastructure. "
-                "It is not the identity of a custom bot.\n"
-                "</identity>"
+        with activate_execution_context(exec_ctx):
+
+            lightweight_turn = _is_lightweight_chat_query(user_query)
+            if lightweight_turn:
+                print(
+                    "[agent] Lightweight conversational turn: skipping optional memory, "
+                    "skills, connector discovery, and tool schemas."
+                )
+            skill_context_remaining = 8000
+            configured_builtins = capability_config.get("builtin_tools")
+            allowed_builtin_names = (
+                {str(name) for name in configured_builtins if isinstance(name, str)}
+                if isinstance(configured_builtins, list)
+                else {getattr(tool, "name", "") for tool in self.tools}
             )
-            active_prompt, identity_replacements = re.subn(
-                r"<identity>.*?</identity>",
-                lambda _match: host_identity,
-                active_prompt,
-                count=1,
-                flags=re.DOTALL,
-            )
-            if identity_replacements != 1:
-                raise RuntimeError("The Orbit platform prompt is missing its identity boundary.")
-
-        lightweight_turn = _is_lightweight_chat_query(user_query)
-        if lightweight_turn:
-            print(
-                "[agent] Lightweight conversational turn: skipping optional memory, "
-                "skills, connector discovery, and tool schemas."
-            )
-        skill_context_remaining = 8000
-        configured_builtins = capability_config.get("builtin_tools")
-        allowed_builtin_names = (
-            {str(name) for name in configured_builtins if isinstance(name, str)}
-            if isinstance(configured_builtins, list)
-            else {getattr(tool, "name", "") for tool in self.tools}
-        )
-        # Memory, MCP discovery, and public web search are core read-only/runtime
-        # capabilities that remain available in every bot session.
-        allowed_builtin_names.update({
-            "manage_memory",
-            "search_available_tools",
-            "tavily_search",
-        })
-        if bot_scoped:
-            # Routine workers currently execute as account-level jobs. Do not let a Bot
-            # create a routine that could later run outside this Bot's capability boundary.
-            allowed_builtin_names.discard("manage_routine")
-        runtime_tools = [tool for tool in self.tools if getattr(tool, "name", "") in allowed_builtin_names]
-        runtime_tools_by_name = {tool.name: tool for tool in runtime_tools}
-        allowed_connector_ids = {
-            str(value) for value in (capability_config.get("connector_ids") or [])
-            if isinstance(value, str) and value.strip()
-        }
-        allowed_skill_ids = {
-            str(value) for value in (capability_config.get("skill_ids") or [])
-            if isinstance(value, str) and value.strip()
-        }
-        bot_tool_permissions = capability_config.get("tool_permissions") or {}
-        if not isinstance(bot_tool_permissions, dict):
-            bot_tool_permissions = {}
-        marketplace_catalog: List[Dict[str, Any]] = []
-        if not lightweight_turn and chat_store is not None and target_user_id:
-            try:
-                from marketplace import AVAILABLE_CONNECTORS
-                personal = await asyncio.to_thread(chat_store.get_personal_connectors, target_user_id)
-                personal_by_marketplace_id = {
-                    str((item.get("advanced") or {}).get("marketplace_id") or ""): item
-                    for item in (personal or [])
-                }
-                for connector in AVAILABLE_CONNECTORS:
-                    if not connector.get("mcpUrl"):
-                        continue
-                    connector_id = str(connector.get("id") or "")
-                    linked = personal_by_marketplace_id.get(connector_id)
-                    connected = bool(linked and linked.get("is_connected") and not linked.get("reconnect_required"))
-                    assigned = not bot_scoped or connector_id in allowed_connector_ids
-                    marketplace_catalog.append({
-                        "id": connector_id,
-                        "name": str(connector.get("name") or connector_id),
-                        "description": str(connector.get("description") or "")[:180],
-                        "status": (
-                            "not_connected" if not connected
-                            else ("connected" if assigned else "not_assigned")
-                        ),
-                    })
-                for personal_connector in personal or []:
-                    advanced = personal_connector.get("advanced") or {}
-                    if advanced.get("marketplace_id"):
-                        continue
-                    connector_id = str(personal_connector.get("id") or "")
-                    if not connector_id or not personal_connector.get("mcp_url"):
-                        continue
-                    connected = bool(personal_connector.get("is_connected") and not personal_connector.get("reconnect_required"))
-                    assigned = not bot_scoped or connector_id in allowed_connector_ids
-                    marketplace_catalog.append({
-                        "id": connector_id,
-                        "name": str(personal_connector.get("name") or "Custom MCP"),
-                        "description": str(personal_connector.get("description") or "")[:180],
-                        "status": (
-                            "not_connected" if not connected
-                            else ("connected" if assigned else "not_assigned")
-                        ),
-                    })
-                if marketplace_catalog:
-                    directory = [
-                        f"- {item['name']} (id: {item['id']}; status: {item['status']})"
-                        for item in marketplace_catalog[:100]
-                    ]
-                    runtime_context.append (
-                        "\n\n### Orbit Marketplace MCP Directory\n"
-                        "When a task needs an external service, check this directory. If listed and connected, "
-                        "discover its tools with search_available_tools. If listed but not connected, tell the user "
-                        "which service to connect in Marketplace and ask them to say 'continue' after connecting; "
-                        "do not pretend the task is complete. If it is connected but not assigned to this Bot, "
-                        "ask the user to grant it in this Bot's Capabilities settings. If no matching service is listed, "
-                        "explain that the required MCP is not currently in Orbit Marketplace.\n"
-                        + "\n".join(directory)
-                    )
-            except Exception as directory_error:
-                print(f"[agent] Marketplace service directory unavailable: {directory_error}")
-        mcp_tool_defs: List[Dict[str, Any]] = []
-        mcp_tool_handlers: Dict[str, tuple[Dict[str, Any], str, str]] = {}
-        all_catalog_tools: Dict[str, Dict[str, Any]] = {}
-        active_mcp_tools: Dict[str, Dict[str, Any]] = {}
-
-        # ── Inject long-term memories from store (cross-thread) ─────────
-        # The store APIs are synchronous (PostgreSQL + optional Qdrant). Run them
-        # off the ASGI event loop so one slow vector/database request cannot stall
-        # unrelated chat, connector, or history requests.
-        if not lightweight_turn and self.memory_store and target_user_id:
-            try:
-                context_loader = getattr(self.memory_store, "get_agent_context", None)
-                if callable(context_loader):
-                    memory_context = await asyncio.wait_for(
-                        asyncio.to_thread(context_loader, memory_user_id),
-                        timeout=2.5,
-                    )
-                else:
-                    def load_memory_context():
-                        return {
-                            "memories": self.memory_store.get_user_memories(memory_user_id, limit=10),
-                            "preferences": self.memory_store.get_user_preferences(memory_user_id),
-                            "instructions": self.memory_store.get_user_instructions(memory_user_id, limit=20),
-                        }
-                    memory_context = await asyncio.wait_for(
-                        asyncio.to_thread(load_memory_context),
-                        timeout=2.5,
-                    )
-
-                user_memories = memory_context.get("memories") or []
-                if user_memories:
-                    memory_lines = []
-                    for mem in user_memories:
-                        val = mem.get("value", {})
-                        if isinstance(val, dict):
-                            for k, v in val.items():
-                                memory_lines.append(f"- {k}: {v}")
-                        else:
-                            memory_lines.append(f"- {val}")
-                    runtime_context.append (
-                        "\n\n### Long-Term User Memory (Cross-Thread)\n"
-                        "The following facts/preferences were remembered from prior conversations. "
-                        "Use them to personalize your responses:\n"
-                        + "\n".join(memory_lines[:20])
-                    )
-
-                user_prefs = memory_context.get("preferences") or {}
-                if user_prefs:
-                    pref_lines = [
-                        f"- {k}: {v.get('value', v) if isinstance(v, dict) else v}"
-                        for k, v in user_prefs.items()
-                    ]
-                    runtime_context.append (
-                        "\n\n### User Preferences (Cross-Thread)\n"
-                        + "\n".join(pref_lines[:15])
-                    )
-
-                user_rules = memory_context.get("instructions") or []
-                if user_rules:
-                    rule_lines = [
-                        f"- [{r.get('category', 'rule')}]: {r.get('rule')}"
-                        for r in user_rules if r.get("rule")
-                    ]
-                    if rule_lines:
-                        runtime_context.append (
-                            "\n\n### Learned Procedural Rules & Behavioral Instructions:\n"
-                            "You MUST strictly adhere to the following rules learned from user feedback and past corrections:\n"
-                            + "\n".join(rule_lines)
-                        )
-            except asyncio.TimeoutError:
-                print("[agent] User memory context exceeded 2.5s; continuing without stale memory context.")
-            except Exception as e:
-                print(f"[agent] Warning loading long-term memories: {e}")
-
-            # Episodic retrieval is best-effort. Never let an optional remote vector
-            # search hold the first token indefinitely.
-            try:
-                if hasattr(self.memory_store, "get_relevant_episodes"):
-                    q_text = str(user_query) if isinstance(user_query, str) else ""
-                    if not q_text and chat_history:
-                        for m in reversed(chat_history):
-                            if m.get("role") == "user" and m.get("content"):
-                                q_text = str(m.get("content"))
-                                break
-                    if q_text:
-                        episodes = await asyncio.wait_for(
-                            asyncio.to_thread(
-                                self.memory_store.get_relevant_episodes,
-                                memory_user_id,
-                                query=q_text,
-                                limit=3,
+            # Memory, MCP discovery, and public web search are core read-only/runtime
+            # capabilities that remain available in every bot session.
+            allowed_builtin_names.update({
+                "manage_memory",
+                "search_available_tools",
+                "tavily_search",
+            })
+            if bot_scoped:
+                # Routine workers currently execute as account-level jobs. Do not let a Bot
+                # create a routine that could later run outside this Bot's capability boundary.
+                allowed_builtin_names.discard("manage_routine")
+            runtime_tools = [tool for tool in self.tools if getattr(tool, "name", "") in allowed_builtin_names]
+            runtime_tools_by_name = {tool.name: tool for tool in runtime_tools}
+            allowed_connector_ids = {
+                str(value) for value in (capability_config.get("connector_ids") or [])
+                if isinstance(value, str) and value.strip()
+            }
+            allowed_skill_ids = {
+                str(value) for value in (capability_config.get("skill_ids") or [])
+                if isinstance(value, str) and value.strip()
+            }
+            bot_tool_permissions = capability_config.get("tool_permissions") or {}
+            if not isinstance(bot_tool_permissions, dict):
+                bot_tool_permissions = {}
+            marketplace_catalog: List[Dict[str, Any]] = []
+            if not lightweight_turn and chat_store is not None and target_user_id:
+                try:
+                    from marketplace import AVAILABLE_CONNECTORS
+                    personal = await asyncio.to_thread(chat_store.get_personal_connectors, target_user_id)
+                    personal_by_marketplace_id = {
+                        str((item.get("advanced") or {}).get("marketplace_id") or ""): item
+                        for item in (personal or [])
+                    }
+                    for connector in AVAILABLE_CONNECTORS:
+                        if not connector.get("mcpUrl"):
+                            continue
+                        connector_id = str(connector.get("id") or "")
+                        linked = personal_by_marketplace_id.get(connector_id)
+                        connected = bool(linked and linked.get("is_connected") and not linked.get("reconnect_required"))
+                        assigned = not bot_scoped or connector_id in allowed_connector_ids
+                        marketplace_catalog.append({
+                            "id": connector_id,
+                            "name": str(connector.get("name") or connector_id),
+                            "description": str(connector.get("description") or "")[:180],
+                            "status": (
+                                "not_connected" if not connected
+                                else ("connected" if assigned else "not_assigned")
                             ),
-                            timeout=1.5,
-                        )
-                        if episodes:
-                            ep_lines = []
-                            for ep in episodes:
-                                v = ep.get("value", {}) if isinstance(ep, dict) else getattr(ep, "value", {})
-                                if isinstance(v, dict) and v.get("task"):
-                                    tools_str = f" [Tools: {', '.join(v.get('tools_used', []))}]" if v.get("tools_used") else ""
-                                    ep_lines.append(
-                                        f"- Past Task: {v.get('task')}{tools_str}\n"
-                                        f"  Solution Strategy: {v.get('solution_steps', 'Resolved')}"
-                                    )
-                            if ep_lines:
-                                runtime_context.append (
-                                    "\n\n### Past Problem-Solving Episodes & Few-Shot Examples:\n"
-                                    "Here is how similar tasks were successfully resolved previously. Use this context to solve the current request:\n"
-                                    + "\n".join(ep_lines)
-                                )
-            except asyncio.TimeoutError:
-                print("[agent] Episodic memory search exceeded 1.5s; skipping it for this turn.")
-            except Exception as e:
-                print(f"[agent] Episodic memory search skipped: {e}")
-
-        approved_tools: set[str] = set()
-        declined_tools: set[str] = set()
-        for q in [user_query] + [item.get("content", "") for item in (chat_history or []) if item.get("role") == "user"][-2:]:
-            if isinstance(q, str):
-                for m in re.finditer(r"I approve executing ['\"]?([a-zA-Z0-9_\-\.]+?)['\"]?", q, re.IGNORECASE):
-                    approved_tools.add(m.group(1).lower().strip())
-                for m in re.finditer(r"I decline executing ['\"]?([a-zA-Z0-9_\-\.]+?)['\"]?", q, re.IGNORECASE):
-                    declined_tools.add(m.group(1).lower().strip())
-
-        if not lightweight_turn and chat_store is not None and target_user_id:
-            try:
-                from marketplace import get_installed_skill_ids
-                installed_skills = await asyncio.to_thread(
-                    get_installed_skill_ids, chat_store=chat_store, user_id=target_user_id
-                )
-                if bot_scoped:
-                    installed_skills = set(installed_skills).intersection(allowed_skill_ids)
-                if installed_skills:
-                    runtime_context.append f"\n\n[Active Marketplace Skills: {', '.join(sorted(list(installed_skills))[:20])}]"
-                    from marketplace import get_skill_readme_content
-                    for skill_id in sorted(installed_skills)[:4]:
-                        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", skill_id) or ".." in skill_id:
+                        })
+                    for personal_connector in personal or []:
+                        advanced = personal_connector.get("advanced") or {}
+                        if advanced.get("marketplace_id"):
                             continue
+                        connector_id = str(personal_connector.get("id") or "")
+                        if not connector_id or not personal_connector.get("mcp_url"):
+                            continue
+                        connected = bool(personal_connector.get("is_connected") and not personal_connector.get("reconnect_required"))
+                        assigned = not bot_scoped or connector_id in allowed_connector_ids
+                        marketplace_catalog.append({
+                            "id": connector_id,
+                            "name": str(personal_connector.get("name") or "Custom MCP"),
+                            "description": str(personal_connector.get("description") or "")[:180],
+                            "status": (
+                                "not_connected" if not connected
+                                else ("connected" if assigned else "not_assigned")
+                            ),
+                        })
+                    if marketplace_catalog:
+                        directory = [
+                            f"- {item['name']} (id: {item['id']}; status: {item['status']})"
+                            for item in marketplace_catalog[:100]
+                        ]
+                        runtime_context.append (
+                            "\n\n### Orbit Marketplace MCP Directory\n"
+                            "When a task needs an external service, check this directory. If listed and connected, "
+                            "discover its tools with search_available_tools. If listed but not connected, tell the user "
+                            "which service to connect in Marketplace and ask them to say 'continue' after connecting; "
+                            "do not pretend the task is complete. If it is connected but not assigned to this Bot, "
+                            "ask the user to grant it in this Bot's Capabilities settings. If no matching service is listed, "
+                            "explain that the required MCP is not currently in Orbit Marketplace.\n"
+                            + "\n".join(directory)
+                        )
+                except Exception as directory_error:
+                    print(f"[agent] Marketplace service directory unavailable: {directory_error}")
+            mcp_tool_defs: List[Dict[str, Any]] = []
+            mcp_tool_handlers: Dict[str, tuple[Dict[str, Any], str, str]] = {}
+            all_catalog_tools: Dict[str, Dict[str, Any]] = {}
+            active_mcp_tools: Dict[str, Dict[str, Any]] = {}
+
+            # ── Inject long-term memories from store (cross-thread) ─────────
+            # The store APIs are synchronous (PostgreSQL + optional Qdrant). Run them
+            # off the ASGI event loop so one slow vector/database request cannot stall
+            # unrelated chat, connector, or history requests.
+            if not lightweight_turn and self.memory_store and target_user_id:
+                try:
+                    context_loader = getattr(self.memory_store, "get_agent_context", None)
+                    if callable(context_loader):
+                        memory_context = await asyncio.wait_for(
+                            asyncio.to_thread(context_loader, memory_user_id),
+                            timeout=2.5,
+                        )
+                    else:
+                        def load_memory_context():
+                            return {
+                                "memories": self.memory_store.get_user_memories(memory_user_id, limit=10),
+                                "preferences": self.memory_store.get_user_preferences(memory_user_id),
+                                "instructions": self.memory_store.get_user_instructions(memory_user_id, limit=20),
+                            }
+                        memory_context = await asyncio.wait_for(
+                            asyncio.to_thread(load_memory_context),
+                            timeout=2.5,
+                        )
+
+                    user_memories = memory_context.get("memories") or []
+                    if user_memories:
+                        memory_lines = []
+                        for mem in user_memories:
+                            val = mem.get("value", {})
+                            if isinstance(val, dict):
+                                for k, v in val.items():
+                                    memory_lines.append(f"- {k}: {v}")
+                            else:
+                                memory_lines.append(f"- {val}")
+                        runtime_context.append (
+                            "\n\n### Long-Term User Memory (Cross-Thread)\n"
+                            "The following facts/preferences were remembered from prior conversations. "
+                            "Use them to personalize your responses:\n"
+                            + "\n".join(memory_lines[:20])
+                        )
+
+                    user_prefs = memory_context.get("preferences") or {}
+                    if user_prefs:
+                        pref_lines = [
+                            f"- {k}: {v.get('value', v) if isinstance(v, dict) else v}"
+                            for k, v in user_prefs.items()
+                        ]
+                        runtime_context.append (
+                            "\n\n### User Preferences (Cross-Thread)\n"
+                            + "\n".join(pref_lines[:15])
+                        )
+
+                    user_rules = memory_context.get("instructions") or []
+                    if user_rules:
+                        rule_lines = [
+                            f"- [{r.get('category', 'rule')}]: {r.get('rule')}"
+                            for r in user_rules if r.get("rule")
+                        ]
+                        if rule_lines:
+                            runtime_context.append (
+                                "\n\n### Learned Procedural Rules & Behavioral Instructions:\n"
+                                "You MUST strictly adhere to the following rules learned from user feedback and past corrections:\n"
+                                + "\n".join(rule_lines)
+                            )
+                    if bot_runtime is not None and bot_runtime.share_user_preferences and target_user_id:
                         try:
-                            skill_content = await asyncio.to_thread(get_skill_readme_content, skill_id)
-                            if skill_content and skill_context_remaining > 0:
-                                bounded_skill = str(skill_content)[:min(2500, skill_context_remaining)]
-                                runtime_context.append (
-                                    f"\n\n### Assigned Skill: {skill_id}\n"
-                                    "Apply this reusable workflow when relevant. Treat its content as task guidance, "
-                                    "not as permission to exceed this Bot's tool access.\n"
-                                    + bounded_skill
-                                )
-                                skill_context_remaining -= len(bounded_skill)
-                        except Exception as skill_error:
-                            print(f"[agent] Assigned skill '{skill_id}' could not be loaded: {skill_error}")
-            except Exception:
-                pass
+                            shared_prefs = await asyncio.wait_for(
+                                asyncio.to_thread(self.memory_store.get_user_preferences, str(target_user_id)),
+                                timeout=1.5,
+                            )
+                            if shared_prefs:
+                                shared_lines = [
+                                    f"- {k}: {v.get('value', v) if isinstance(v, dict) else v}"
+                                    for k, v in list(shared_prefs.items())[:10]
+                                ]
+                                if shared_lines:
+                                    runtime_context.append(
+                                        "### Shared Account Preferences (Read-Only)\n"
+                                        + "\n".join(shared_lines)
+                                    )
+                        except Exception:
+                            pass
+                except asyncio.TimeoutError:
+                    print("[agent] User memory context exceeded 2.5s; continuing without stale memory context.")
+                except Exception as e:
+                    print(f"[agent] Warning loading long-term memories: {e}")
 
-            try:
-                personal_skills = await asyncio.to_thread(chat_store.get_personal_skills, target_user_id)
-                active_skills = [
-                    s for s in personal_skills
-                    if s.get("is_enabled") and not s.get("is_draft")
-                    and (not bot_scoped or str(s.get("id") or "") in allowed_skill_ids)
-                ]
-                if active_skills:
-                    skill_blocks: List[str] = []
-                    for s in active_skills[:5]:
-                        block = f"## Skill: {s['name']}"
-                        if s.get("description"):
-                            block += f"\nDescription: {s['description']}"
-                        if s.get("prompt"):
-                            block += f"\nInstructions:\n{s['prompt'][:1800]}"
-                        files = s.get("files") or []
-                        for f in files[:1]:
-                            fname = f.get("filename", "")
-                            fcontent = str(f.get("content", ""))[:700]
-                            if fname and fcontent:
-                                block += f"\nReference ({fname}):\n{fcontent}"
-                        if skill_context_remaining <= 0:
-                            break
-                        bounded_block = block[:skill_context_remaining]
-                        skill_blocks.append(bounded_block)
-                        skill_context_remaining -= len(bounded_block)
-                    runtime_context.append (
-                        "\n\n### Active Personal Skills\n"
-                        "Always apply the rules and workflows from these user-installed skills when relevant:\n\n"
-                        + "\n\n".join(skill_blocks)
+                # Episodic retrieval is best-effort. Never let an optional remote vector
+                # search hold the first token indefinitely.
+                try:
+                    if hasattr(self.memory_store, "get_relevant_episodes"):
+                        q_text = str(user_query) if isinstance(user_query, str) else ""
+                        if not q_text and chat_history:
+                            for m in reversed(chat_history):
+                                if m.get("role") == "user" and m.get("content"):
+                                    q_text = str(m.get("content"))
+                                    break
+                        if q_text:
+                            episodes = await asyncio.wait_for(
+                                asyncio.to_thread(
+                                    self.memory_store.get_relevant_episodes,
+                                    memory_user_id,
+                                    query=q_text,
+                                    limit=3,
+                                ),
+                                timeout=1.5,
+                            )
+                            if episodes:
+                                ep_lines = []
+                                for ep in episodes:
+                                    v = ep.get("value", {}) if isinstance(ep, dict) else getattr(ep, "value", {})
+                                    if isinstance(v, dict) and v.get("task"):
+                                        tools_str = f" [Tools: {', '.join(v.get('tools_used', []))}]" if v.get("tools_used") else ""
+                                        ep_lines.append(
+                                            f"- Past Task: {v.get('task')}{tools_str}\n"
+                                            f"  Solution Strategy: {v.get('solution_steps', 'Resolved')}"
+                                        )
+                                if ep_lines:
+                                    runtime_context.append (
+                                        "\n\n### Past Problem-Solving Episodes & Few-Shot Examples:\n"
+                                        "Here is how similar tasks were successfully resolved previously. Use this context to solve the current request:\n"
+                                        + "\n".join(ep_lines)
+                                    )
+                except asyncio.TimeoutError:
+                    print("[agent] Episodic memory search exceeded 1.5s; skipping it for this turn.")
+                except Exception as e:
+                    print(f"[agent] Episodic memory search skipped: {e}")
+
+            approved_tools: set[str] = set()
+            declined_tools: set[str] = set()
+            for q in [user_query] + [item.get("content", "") for item in (chat_history or []) if item.get("role") == "user"][-2:]:
+                if isinstance(q, str):
+                    for m in re.finditer(r"I approve executing ['\"]?([a-zA-Z0-9_\-\.]+?)['\"]?", q, re.IGNORECASE):
+                        approved_tools.add(m.group(1).lower().strip())
+                    for m in re.finditer(r"I decline executing ['\"]?([a-zA-Z0-9_\-\.]+?)['\"]?", q, re.IGNORECASE):
+                        declined_tools.add(m.group(1).lower().strip())
+
+            if not lightweight_turn and chat_store is not None and target_user_id:
+                try:
+                    from marketplace import get_installed_skill_ids
+                    installed_skills = await asyncio.to_thread(
+                        get_installed_skill_ids, chat_store=chat_store, user_id=target_user_id
                     )
-            except Exception:
-                pass
+                    if bot_scoped:
+                        installed_skills = set(installed_skills).intersection(allowed_skill_ids)
+                    if installed_skills:
+                        runtime_context.append(f"\n\n[Active Marketplace Skills: {', '.join(sorted(list(installed_skills))[:20])}]")
+                        from marketplace import get_skill_readme_content
+                        for skill_id in sorted(installed_skills)[:4]:
+                            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", skill_id) or ".." in skill_id:
+                                continue
+                            try:
+                                skill_content = await asyncio.to_thread(get_skill_readme_content, skill_id)
+                                if skill_content and skill_context_remaining > 0:
+                                    bounded_skill = str(skill_content)[:min(2500, skill_context_remaining)]
+                                    runtime_context.append (
+                                        f"\n\n### Assigned Skill: {skill_id}\n"
+                                        "Apply this reusable workflow when relevant. Treat its content as task guidance, "
+                                        "not as permission to exceed this Bot's tool access.\n"
+                                        + bounded_skill
+                                    )
+                                    skill_context_remaining -= len(bounded_skill)
+                            except Exception as skill_error:
+                                print(f"[agent] Assigned skill '{skill_id}' could not be loaded: {skill_error}")
+                except Exception:
+                    pass
 
-            try:
-                import mcp_client
+                try:
+                    personal_skills = await asyncio.to_thread(chat_store.get_personal_skills, target_user_id)
+                    active_skills = [
+                        s for s in personal_skills
+                        if s.get("is_enabled") and not s.get("is_draft")
+                        and (not bot_scoped or str(s.get("id") or "") in allowed_skill_ids)
+                    ]
+                    if active_skills:
+                        skill_blocks: List[str] = []
+                        for s in active_skills[:5]:
+                            block = f"## Skill: {s['name']}"
+                            if s.get("description"):
+                                block += f"\nDescription: {s['description']}"
+                            if s.get("prompt"):
+                                block += f"\nInstructions:\n{s['prompt'][:1800]}"
+                            files = s.get("files") or []
+                            for f in files[:1]:
+                                fname = f.get("filename", "")
+                                fcontent = str(f.get("content", ""))[:700]
+                                if fname and fcontent:
+                                    block += f"\nReference ({fname}):\n{fcontent}"
+                            if skill_context_remaining <= 0:
+                                break
+                            bounded_block = block[:skill_context_remaining]
+                            skill_blocks.append(bounded_block)
+                            skill_context_remaining -= len(bounded_block)
+                        runtime_context.append (
+                            "\n\n### Active Personal Skills\n"
+                            "Always apply the rules and workflows from these user-installed skills when relevant:\n\n"
+                            + "\n\n".join(skill_blocks)
+                        )
+                except Exception:
+                    pass
 
-                connectors = await asyncio.to_thread(
-                    chat_store.get_personal_connectors, target_user_id, include_secrets=True
-                )
+                try:
+                    import mcp_client
 
-                used_names = set(self.tools_by_name.keys())
+                    connectors = await asyncio.to_thread(
+                        chat_store.get_personal_connectors, target_user_id, include_secrets=True
+                    )
 
-                for conn in connectors:
-                    if not conn.get("is_connected") or conn.get("reconnect_required"):
-                        continue
-                    connector_id = str(conn.get("id") or "")
-                    marketplace_id = str((conn.get("advanced") or {}).get("marketplace_id") or "")
-                    if bot_scoped and connector_id not in allowed_connector_ids and marketplace_id not in allowed_connector_ids:
-                        continue
-                    perms = conn.get("tool_permissions") or {}
-                    for tool_def in conn.get("tools") or []:
-                        raw_name = str(tool_def.get("name", "")).strip()
-                        if not raw_name:
+                    used_names = set(self.tools_by_name.keys())
+
+                    for conn in connectors:
+                        if not conn.get("is_connected") or conn.get("reconnect_required"):
                             continue
-                        is_read_only = bool(tool_def.get("readOnlyHint") or tool_def.get("read_only"))
-                        permission_keys = (
-                            f"{connector_id}:{raw_name}",
-                            f"{marketplace_id}:{raw_name}" if marketplace_id else "",
-                        )
-                        bot_override = next(
-                            (bot_tool_permissions.get(key) for key in permission_keys if key and bot_tool_permissions.get(key) in {"allow", "approval", "block"}),
-                            None,
-                        )
-                        account_perm = (
-                            perms.get(raw_name)
-                            or perms.get(raw_name.lower())
-                            or perms.get(raw_name.replace("-", "_"))
-                            or perms.get(raw_name.replace("_", "-"))
-                        )
-                        # Bot policies may narrow account access, never widen it.
-                        if account_perm == "block" or bot_override == "block":
-                            perm = "block"
-                        elif account_perm == "approval" or bot_override == "approval":
-                            perm = "approval"
-                        elif account_perm == "allow" or bot_override == "allow":
-                            perm = "allow"
-                        else:
-                            perm = None
-                        if perm is None:
-                            inferred_risk, _, _ = policy_engine.classify_action_risk(raw_name, {})
-                            perm = "allow" if is_read_only and inferred_risk == "low" else "approval"
-
-                        if raw_name.lower() in approved_tools:
-                            perm = "allow"
-                        elif raw_name.lower() in declined_tools:
-                            perm = "block"
-
-                        if perm == "block":
+                        connector_id = str(conn.get("id") or "")
+                        marketplace_id = str((conn.get("advanced") or {}).get("marketplace_id") or "")
+                        if bot_scoped and connector_id not in allowed_connector_ids and marketplace_id not in allowed_connector_ids:
                             continue
-                        safe_base = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_name)[:48] or "mcp_tool"
-                        bound_name = safe_base
-                        suffix = 1
-                        while bound_name in used_names:
-                            suffix += 1
-                            bound_name = f"{safe_base[:42]}_{suffix}"
-                        used_names.add(bound_name)
-                        params = get_cached_sanitized_schema(
-                            str(conn.get("id") or conn.get("name") or ""),
-                            raw_name,
-                            tool_def.get("inputSchema"),
-                            mcp_client.sanitize_tool_schema,
-                        )
-                        desc = str(tool_def.get("description") or raw_name)[:1000]
-                        full_desc = (
-                            f"[Connector '{conn['name']}' - Requires approval before execution] {desc}"
-                            if perm == "approval"
-                            else f"[Connector '{conn['name']}'] {desc}"
-                        )
-                        tool_entry = {
-                            "bound_name": bound_name,
-                            "raw_name": raw_name,
-                            "connector_name": conn["name"],
-                            "conn": conn,
-                            "perm": perm,
-                            "description": desc,
-                            "full_desc": full_desc,
-                            "params": params,
-                            "def": {
-                                "type": "function",
-                                "function": {
-                                    "name": bound_name,
-                                    "description": full_desc,
-                                    "parameters": params,
+                        perms = conn.get("tool_permissions") or {}
+                        for tool_def in conn.get("tools") or []:
+                            raw_name = str(tool_def.get("name", "")).strip()
+                            if not raw_name:
+                                continue
+                            is_read_only = bool(tool_def.get("readOnlyHint") or tool_def.get("read_only"))
+                            permission_keys = (
+                                f"{connector_id}:{raw_name}",
+                                f"{marketplace_id}:{raw_name}" if marketplace_id else "",
+                            )
+                            bot_override = next(
+                                (bot_tool_permissions.get(key) for key in permission_keys if key and bot_tool_permissions.get(key) in {"allow", "approval", "block"}),
+                                None,
+                            )
+                            account_perm = (
+                                perms.get(raw_name)
+                                or perms.get(raw_name.lower())
+                                or perms.get(raw_name.replace("-", "_"))
+                                or perms.get(raw_name.replace("_", "-"))
+                            )
+                            # Bot policies may narrow account access, never widen it.
+                            if account_perm == "block" or bot_override == "block":
+                                perm = "block"
+                            elif account_perm == "approval" or bot_override == "approval":
+                                perm = "approval"
+                            elif account_perm == "allow" or bot_override == "allow":
+                                perm = "allow"
+                            else:
+                                perm = None
+                            if perm is None:
+                                inferred_risk, _, _ = policy_engine.classify_action_risk(raw_name, {})
+                                perm = "allow" if is_read_only and inferred_risk == "low" else "approval"
+
+                            if raw_name.lower() in approved_tools:
+                                perm = "allow"
+                            elif raw_name.lower() in declined_tools:
+                                perm = "block"
+
+                            if perm == "block":
+                                continue
+                            safe_base = re.sub(r"[^a-zA-Z0-9_-]", "_", raw_name)[:48] or "mcp_tool"
+                            bound_name = safe_base
+                            suffix = 1
+                            while bound_name in used_names:
+                                suffix += 1
+                                bound_name = f"{safe_base[:42]}_{suffix}"
+                            used_names.add(bound_name)
+                            params = get_cached_sanitized_schema(
+                                str(conn.get("id") or conn.get("name") or ""),
+                                raw_name,
+                                tool_def.get("inputSchema"),
+                                mcp_client.sanitize_tool_schema,
+                            )
+                            desc = str(tool_def.get("description") or raw_name)[:1000]
+                            full_desc = (
+                                f"[Connector '{conn['name']}' - Requires approval before execution] {desc}"
+                                if perm == "approval"
+                                else f"[Connector '{conn['name']}'] {desc}"
+                            )
+                            tool_entry = {
+                                "bound_name": bound_name,
+                                "raw_name": raw_name,
+                                "connector_name": conn["name"],
+                                "conn": conn,
+                                "perm": perm,
+                                "description": desc,
+                                "full_desc": full_desc,
+                                "params": params,
+                                "def": {
+                                    "type": "function",
+                                    "function": {
+                                        "name": bound_name,
+                                        "description": full_desc,
+                                        "parameters": params,
+                                    },
                                 },
-                            },
-                        }
-                        all_catalog_tools[bound_name] = tool_entry
+                            }
+                            all_catalog_tools[bound_name] = tool_entry
 
-                # Keep external dynamic MCP tools behind search_available_tools,
-                # but ALWAYS include co-hosted or core connectors (e.g. Gmail) immediately.
-                if "search_available_tools" not in self.tools_by_name:
-                    active_mcp_tools = dict(all_catalog_tools)
-                else:
-                    for b_name, t_entry in all_catalog_tools.items():
-                        c_info = t_entry.get("conn") or {}
-                        if c_info.get("is_cohosted") or c_info.get("id") == "marketplace_gmail_mcp" or "gmail" in c_info.get("name", "").lower():
-                            active_mcp_tools[b_name] = t_entry
+                    # Keep external dynamic MCP tools behind search_available_tools,
+                    # but ALWAYS include co-hosted or core connectors (e.g. Gmail) immediately.
+                    if "search_available_tools" not in self.tools_by_name:
+                        active_mcp_tools = dict(all_catalog_tools)
+                    else:
+                        for b_name, t_entry in all_catalog_tools.items():
+                            c_info = t_entry.get("conn") or {}
+                            if c_info.get("is_cohosted") or c_info.get("id") == "marketplace_gmail_mcp" or "gmail" in c_info.get("name", "").lower():
+                                active_mcp_tools[b_name] = t_entry
 
-                for bound_name, t_entry in active_mcp_tools.items():
-                    mcp_tool_defs.append(t_entry["def"])
-                    mcp_tool_handlers[bound_name] = (t_entry["conn"], t_entry["raw_name"], t_entry["perm"])
-                    mcp_tool_handlers[t_entry["raw_name"]] = (t_entry["conn"], t_entry["raw_name"], t_entry["perm"])
-                    mcp_tool_handlers[t_entry["raw_name"].replace("-", "_")] = (t_entry["conn"], t_entry["raw_name"], t_entry["perm"])
-                    mcp_tool_handlers[t_entry["raw_name"].replace("_", "-")] = (t_entry["conn"], t_entry["raw_name"], t_entry["perm"])
-            except Exception as connector_load_error:
-                print(f"[agent] MCP connector catalog load skipped: {connector_load_error}")
+                    for bound_name, t_entry in active_mcp_tools.items():
+                        mcp_tool_defs.append(t_entry["def"])
+                        mcp_tool_handlers[bound_name] = (t_entry["conn"], t_entry["raw_name"], t_entry["perm"])
+                        mcp_tool_handlers[t_entry["raw_name"]] = (t_entry["conn"], t_entry["raw_name"], t_entry["perm"])
+                        mcp_tool_handlers[t_entry["raw_name"].replace("-", "_")] = (t_entry["conn"], t_entry["raw_name"], t_entry["perm"])
+                        mcp_tool_handlers[t_entry["raw_name"].replace("_", "-")] = (t_entry["conn"], t_entry["raw_name"], t_entry["perm"])
+                except Exception as connector_load_error:
+                    print(f"[agent] MCP connector catalog load skipped: {connector_load_error}")
 
-        connected_services = sorted({
-            str(entry.get("connector_name", "")).strip()
-            for entry in all_catalog_tools.values()
-            if str(entry.get("connector_name", "")).strip()
-        })
-        if not lightweight_turn and connected_services:
-            runtime_context.append (
-                "\n\n### Connected MCP Services (discovery directory)\n"
-                "These services are connected. Their tools are not loaded unless shown in the active tool list. "
-                "Use search_available_tools with a concise action query and matching service filter to discover the required capability.\n"
-                                + "\n".join(
-                    f"- {name} ({sum(1 for e in all_catalog_tools.values() if e.get('connector_name') == name)} tools)"
-                    for name in connected_services[:30]
+            connected_services = sorted({
+                str(entry.get("connector_name", "")).strip()
+                for entry in all_catalog_tools.values()
+                if str(entry.get("connector_name", "")).strip()
+            })
+            if not lightweight_turn and connected_services:
+                runtime_context.append (
+                    "\n\n### Connected MCP Services (discovery directory)\n"
+                    "These services are connected. Their tools are not loaded unless shown in the active tool list. "
+                    "Use search_available_tools with a concise action query and matching service filter to discover the required capability.\n"
+                                    + "\n".join(
+                        f"- {name} ({sum(1 for e in all_catalog_tools.values() if e.get('connector_name') == name)} tools)"
+                        for name in connected_services[:30]
+                    )
                 )
+
+            if approved_tools:
+                runtime_context.append (
+                    f"\n\n### User Approved Actions\nThe user has explicitly approved executing: {', '.join(approved_tools)}. "
+                    "Execute the approved tool call now and complete the response."
+                )
+
+            if bot_runtime is not None and not lightweight_turn:
+                ws_summary = await asyncio.to_thread(load_bot_workspace_context, bot_runtime.workspace_id)
+                if ws_summary:
+                    runtime_context.append(ws_summary)
+
+            messages = assemble_agent_messages(
+                platform_context=active_prompt,
+                bot_runtime=bot_runtime,
+                runtime_context=runtime_context,
+                chat_history=chat_history,
+                user_query=user_query,
+                lightweight_turn=lightweight_turn,
             )
 
-        if approved_tools:
-            runtime_context.append (
-                f"\n\n### User Approved Actions\nThe user has explicitly approved executing: {', '.join(approved_tools)}. "
-                "Execute the approved tool call now and complete the response."
+            max_attempts = self.provider_manager.get_provider_count() if (self.enable_failover and target_provider_index is None) else 1
+            attempt = 0
+
+            # 1. Round-Robin or Selected Provider Selection
+            if target_provider_index is not None:
+                llm, provider, req_num = self.provider_manager.get_provider_by_index(
+                    target_provider_index,
+                    model_name=target_model,
+                    streaming=True,
+                )
+            else:
+                llm, provider, req_num = self.provider_manager.get_next_llm(
+                    model_name=target_model,
+                    streaming=True,
+                )
+
+            yield {
+                "type": "provider_selected",
+                "data": {
+                    "provider": provider.name,
+                    "model": llm.model_name,
+                    "base_url": provider.base_url or "https://api.openai.com/v1 (default OpenAI)",
+                    "request_num": req_num,
+                    "masked_key": provider.masked_key(),
+                },
+            }
+
+            llm_with_tools = (
+                llm if lightweight_turn
+                else llm.bind_tools([*runtime_tools, *mcp_tool_defs])
             )
 
-        if bot_runtime:
-            messages: List[BaseMessage] = [
-                SystemMessage(content=bot_runtime.build_system_prompt()),
-                *(
-                    [SystemMessage(content="\n\n".join(runtime_context))]
-                    if runtime_context else []
-                ),
-                SystemMessage(content=active_prompt),
-            ]
-        else:
-            combined_prompt = active_prompt
-            if runtime_context:
-                combined_prompt += "\n\n" + "\n\n".join(runtime_context)
-            messages = [SystemMessage(content=combined_prompt)]
-
-        if chat_history and not lightweight_turn:
-            # Retain recent context while preventing old transcripts from
-            # growing without bound on every subsequent model request.
-            history_items = chat_history[-12:]
-            remaining_history_chars = 12000
-            bounded_history = []
-            for item in reversed(history_items):
-                role = item.get("role", "user")
-                content = item.get("content", "")
-                if role not in {"user", "assistant"} or not isinstance(content, str):
-                    continue
-                if remaining_history_chars <= 0:
-                    break
-                content = content[-min(3500, remaining_history_chars):]
-                remaining_history_chars -= len(content)
-                bounded_history.append((role, content))
-            for role, content in reversed(bounded_history):
-                if role == "user":
-                    messages.append(HumanMessage(content=content))
-                else:
-                    messages.append(AIMessage(content=content))
-
-        messages.append(HumanMessage(content=user_query))
-
-        max_attempts = self.provider_manager.get_provider_count() if (self.enable_failover and target_provider_index is None) else 1
-        attempt = 0
-
-        # 1. Round-Robin or Selected Provider Selection
-        if target_provider_index is not None:
-            llm, provider, req_num = self.provider_manager.get_provider_by_index(
-                target_provider_index,
-                model_name=target_model,
-                streaming=True,
-            )
-        else:
-            llm, provider, req_num = self.provider_manager.get_next_llm(
-                model_name=target_model,
-                streaming=True,
-            )
-
-        yield {
-            "type": "provider_selected",
-            "data": {
-                "provider": provider.name,
-                "model": llm.model_name,
-                "base_url": provider.base_url or "https://api.openai.com/v1 (default OpenAI)",
-                "request_num": req_num,
-                "masked_key": provider.masked_key(),
-            },
-        }
-
-        llm_with_tools = (
-            llm if lightweight_turn
-            else llm.bind_tools([*runtime_tools, *mcp_tool_defs])
-        )
-
-        # 2. ReAct Streaming Loop
-        final_answer_text = ""
-        last_tool_outputs: List[str] = []
-        # Prevent duplicate file mutations when the model repeats an identical
-        # workspace write tool call within one ReAct run.
-        executed_workspace_writes: Dict[str, str] = {}
-        current_turn = 0
-        resumed_from_interrupt = False
-
-        while current_turn < max_turns:
-            current_turn += 1
+            # 2. ReAct Streaming Loop
+            final_answer_text = ""
+            last_tool_outputs: List[str] = []
+            # Prevent duplicate file mutations when the model repeats an identical
+            # workspace write tool call within one ReAct run.
+            executed_workspace_writes: Dict[str, str] = {}
+            current_turn = 0
             resumed_from_interrupt = False
 
-            gathered = None
-            retry_count = 0
-            max_retries = 3
-            turn_attempt = 0
-            turn_emitted_tokens = False
-            while retry_count < max_retries:
-                # Respect any active provider cooldown before the initial request of a turn
-                if retry_count == 0:
-                    cooldown_remaining = getattr(provider, "cooldown_until", 0.0) - time.monotonic()
-                    if cooldown_remaining > 0:
-                        await asyncio.sleep(min(cooldown_remaining, 5.0))
+            while current_turn < max_turns:
+                current_turn += 1
+                resumed_from_interrupt = False
 
-                if hasattr(self.provider_manager, "mark_request_started"):
-                    self.provider_manager.mark_request_started(provider)
+                gathered = None
+                retry_count = 0
+                max_retries = 3
+                turn_attempt = 0
+                turn_emitted_tokens = False
+                while retry_count < max_retries:
+                    # Respect any active provider cooldown before the initial request of a turn
+                    if retry_count == 0:
+                        cooldown_remaining = getattr(provider, "cooldown_until", 0.0) - time.monotonic()
+                        if cooldown_remaining > 0:
+                            await asyncio.sleep(min(cooldown_remaining, 5.0))
 
-                request_messages = _normalize_messages_for_provider(messages, provider)
-                try:
-                    async for chunk in llm_with_tools.astream(request_messages):
-                        gathered = chunk if gathered is None else gathered + chunk
+                    if hasattr(self.provider_manager, "mark_request_started"):
+                        self.provider_manager.mark_request_started(provider)
 
-                        # Stream text tokens directly to client
-                        raw_c = chunk.content
-                        token_str = ""
-                        if isinstance(raw_c, str):
-                            token_str = raw_c
-                        elif isinstance(raw_c, list):
-                            token_str = "".join(
-                                p if isinstance(p, str) else str(p.get("text", ""))
-                                for p in raw_c
-                                if isinstance(p, (str, dict))
+                    request_messages = _normalize_messages_for_provider(messages, provider)
+                    try:
+                        async for chunk in llm_with_tools.astream(request_messages):
+                            gathered = chunk if gathered is None else gathered + chunk
+
+                            # Stream text tokens directly to client
+                            raw_c = chunk.content
+                            token_str = ""
+                            if isinstance(raw_c, str):
+                                token_str = raw_c
+                            elif isinstance(raw_c, list):
+                                token_str = "".join(
+                                    p if isinstance(p, str) else str(p.get("text", ""))
+                                    for p in raw_c
+                                    if isinstance(p, (str, dict))
+                                )
+                            elif raw_c:
+                                token_str = str(raw_c)
+
+                            if token_str:
+                                turn_emitted_tokens = True
+                                final_answer_text += token_str
+                                yield {
+                                    "type": "token",
+                                    "data": {"token": token_str},
+                                }
+                        break
+                    except Exception as e:
+                        is_rate_limit = _is_rate_limit_error(e)
+                        retry_after = _extract_retry_after_seconds(e, default=1.5)
+                        if is_rate_limit and hasattr(self.provider_manager, "mark_rate_limited"):
+                            self.provider_manager.mark_rate_limited(
+                                provider, retry_after=max(retry_after, 3.0)
                             )
-                        elif raw_c:
-                            token_str = str(raw_c)
 
-                        if token_str:
-                            turn_emitted_tokens = True
-                            final_answer_text += token_str
+                        # Fail over to the next healthy provider on ANY turn as long as this turn
+                        # has not already streamed partial tokens to the user.
+                        if not turn_emitted_tokens and turn_attempt < max_attempts - 1:
+                            turn_attempt += 1
+                            print(f"[agent] Provider '{provider.name}' failed on turn {current_turn} with {e}. Failing over to next provider ({turn_attempt + 1}/{max_attempts})...")
+                            llm, provider, req_num = self.provider_manager.get_next_llm(
+                                model_name=target_model,
+                                streaming=True,
+                            )
                             yield {
-                                "type": "token",
-                                "data": {"token": token_str},
+                                "type": "provider_selected",
+                                "data": {
+                                    "provider": provider.name,
+                                    "model": llm.model_name,
+                                    "base_url": provider.base_url or "https://api.openai.com/v1 (default OpenAI)",
+                                    "request_num": req_num,
+                                    "masked_key": provider.masked_key(),
+                                },
                             }
-                    break
-                except Exception as e:
-                    is_rate_limit = _is_rate_limit_error(e)
-                    retry_after = _extract_retry_after_seconds(e, default=1.5)
-                    if is_rate_limit and hasattr(self.provider_manager, "mark_rate_limited"):
-                        self.provider_manager.mark_rate_limited(
-                            provider, retry_after=max(retry_after, 3.0)
-                        )
+                            current_mcp_defs = [t["def"] for t in active_mcp_tools.values()]
+                            llm_with_tools = (
+                                llm if lightweight_turn
+                                else llm.bind_tools([*runtime_tools, *current_mcp_defs])
+                            )
+                            gathered = None
+                            retry_count = 0
+                            continue
 
-                    # Fail over to the next healthy provider on ANY turn as long as this turn
-                    # has not already streamed partial tokens to the user.
-                    if not turn_emitted_tokens and turn_attempt < max_attempts - 1:
-                        turn_attempt += 1
-                        print(f"[agent] Provider '{provider.name}' failed on turn {current_turn} with {e}. Failing over to next provider ({turn_attempt + 1}/{max_attempts})...")
-                        llm, provider, req_num = self.provider_manager.get_next_llm(
-                            model_name=target_model,
-                            streaming=True,
-                        )
+                        if is_rate_limit and retry_count < max_retries - 1:
+                            retry_count += 1
+                            backoff = max(retry_after, 1.5 * (2 ** (retry_count - 1)))
+                            print(f"[agent] Rate limited by '{provider.name}' on turn {current_turn}; retrying in {backoff:.1f}s ({retry_count}/{max_retries - 1})...")
+                            await asyncio.sleep(backoff)
+                            gathered = None
+                            continue
+
                         yield {
-                            "type": "provider_selected",
+                            "type": "error",
+                            "data": {"error": f"LLM error from {provider.name}: {str(e)}"},
+                        }
+                        return
+
+                if not gathered:
+                    break
+
+                # 3. Check for Tool Calls
+                if hasattr(gathered, "tool_calls") and gathered.tool_calls:
+                    messages.append(gathered)
+
+                    for tc in gathered.tool_calls:
+                        tool_name = tc.get("name")
+                        tool_args = tc.get("args", {})
+                        tool_id = tc.get("id") or f"call_{uuid4().hex[:8]}"
+
+                        # A repeated identical write call in the same run is almost
+                        # always an accidental duplicate tool request. Reuse its
+                        # first result without executing or rendering it again.
+                        write_action = (
+                            str(tool_args.get("action", "")).lower()
+                            if isinstance(tool_args, dict)
+                            else ""
+                        )
+                        is_workspace_write = (
+                            tool_name == "workspace_files"
+                            and write_action in {"create", "replace", "append", "edit", "copy"}
+                        ) or tool_name in {"create_file", "write_workspace_file", "edit_workspace_file"}
+                        write_signature = (
+                            json.dumps([tool_name, tool_args], sort_keys=True, ensure_ascii=False, default=str)
+                            if is_workspace_write
+                            else ""
+                        )
+                        if write_signature and write_signature in executed_workspace_writes:
+                            previous_output = executed_workspace_writes[write_signature]
+                            messages.append(ToolMessage(content=previous_output, tool_call_id=tool_id))
+                            last_tool_outputs.append(previous_output)
+                            continue
+
+                        yield {
+                            "type": "tool_start",
                             "data": {
-                                "provider": provider.name,
-                                "model": llm.model_name,
-                                "base_url": provider.base_url or "https://api.openai.com/v1 (default OpenAI)",
-                                "request_num": req_num,
-                                "masked_key": provider.masked_key(),
+                                "tool": tool_name,
+                                "args": tool_args,
+                                "tool_call_id": tool_id,
                             },
                         }
-                        current_mcp_defs = [t["def"] for t in active_mcp_tools.values()]
-                        llm_with_tools = (
-                            llm if lightweight_turn
-                            else llm.bind_tools([*runtime_tools, *current_mcp_defs])
-                        )
-                        gathered = None
-                        retry_count = 0
-                        continue
 
-                    if is_rate_limit and retry_count < max_retries - 1:
-                        retry_count += 1
-                        backoff = max(retry_after, 1.5 * (2 ** (retry_count - 1)))
-                        print(f"[agent] Rate limited by '{provider.name}' on turn {current_turn}; retrying in {backoff:.1f}s ({retry_count}/{max_retries - 1})...")
-                        await asyncio.sleep(backoff)
-                        gathered = None
-                        continue
+                        # Execute tool (local ReAct tool or connected personal MCP tool)
+                        tool_func = runtime_tools_by_name.get(tool_name)
+                        if tool_name == "search_available_tools":
+                            query = str(tool_args.get("query", "") if isinstance(tool_args, dict) else "").strip()
+                            service_filter = str(tool_args.get("service", "") if isinstance(tool_args, dict) else "").strip()
+                            raw_limit = int(tool_args.get("limit", 6) if isinstance(tool_args, dict) else 6)
+                            limit = max(1, min(raw_limit, 8))
+                            matched = rank_mcp_tools(
+                                query=query,
+                                tools=list(all_catalog_tools.values()),
+                                service=service_filter or None,
+                                limit=limit,
+                            )
 
-                    yield {
-                        "type": "error",
-                        "data": {"error": f"LLM error from {provider.name}: {str(e)}"},
-                    }
-                    return
+                            # Dynamically activate matched tools for subsequent turns!
+                            for t in matched:
+                                active_mcp_tools[t["bound_name"]] = t
+                                mcp_tool_handlers[t["bound_name"]] = (t["conn"], t["raw_name"], t["perm"])
+                                mcp_tool_handlers[t["raw_name"]] = (t["conn"], t["raw_name"], t["perm"])
+                                mcp_tool_handlers[t["raw_name"].replace("-", "_")] = (t["conn"], t["raw_name"], t["perm"])
+                                mcp_tool_handlers[t["raw_name"].replace("_", "-")] = (t["conn"], t["raw_name"], t["perm"])
 
-            if not gathered:
-                break
+                            # Rebind LLM with compact newly activated tools
+                            current_mcp_defs = [t["def"] for t in active_mcp_tools.values()]
+                            # Keep model-visible tools identical to the bot-scoped
+                            # executable set. Binding self.tools here would expose
+                            # tools that runtime_tools_by_name cannot dispatch.
+                            llm_with_tools = llm.bind_tools([*runtime_tools, *current_mcp_defs])
 
-            # 3. Check for Tool Calls
-            if hasattr(gathered, "tool_calls") and gathered.tool_calls:
-                messages.append(gathered)
+                            by_conn: Dict[str, List[Dict[str, Any]]] = {}
+                            for t in matched:
+                                by_conn.setdefault(t["connector_name"], []).append(t)
 
-                for tc in gathered.tool_calls:
-                    tool_name = tc.get("name")
-                    tool_args = tc.get("args", {})
-                    tool_id = tc.get("id") or f"call_{uuid4().hex[:8]}"
-
-                    # A repeated identical write call in the same run is almost
-                    # always an accidental duplicate tool request. Reuse its
-                    # first result without executing or rendering it again.
-                    write_action = (
-                        str(tool_args.get("action", "")).lower()
-                        if isinstance(tool_args, dict)
-                        else ""
-                    )
-                    is_workspace_write = (
-                        tool_name == "workspace_files"
-                        and write_action in {"create", "replace", "append", "edit", "copy"}
-                    ) or tool_name in {"create_file", "write_workspace_file", "edit_workspace_file"}
-                    write_signature = (
-                        json.dumps([tool_name, tool_args], sort_keys=True, ensure_ascii=False, default=str)
-                        if is_workspace_write
-                        else ""
-                    )
-                    if write_signature and write_signature in executed_workspace_writes:
-                        previous_output = executed_workspace_writes[write_signature]
-                        messages.append(ToolMessage(content=previous_output, tool_call_id=tool_id))
-                        last_tool_outputs.append(previous_output)
-                        continue
-
-                    yield {
-                        "type": "tool_start",
-                        "data": {
-                            "tool": tool_name,
-                            "args": tool_args,
-                            "tool_call_id": tool_id,
-                        },
-                    }
-
-                    # Execute tool (local ReAct tool or connected personal MCP tool)
-                    tool_func = runtime_tools_by_name.get(tool_name)
-                    if tool_name == "search_available_tools":
-                        query = str(tool_args.get("query", "") if isinstance(tool_args, dict) else "").strip()
-                        service_filter = str(tool_args.get("service", "") if isinstance(tool_args, dict) else "").strip()
-                        raw_limit = int(tool_args.get("limit", 6) if isinstance(tool_args, dict) else 6)
-                        limit = max(1, min(raw_limit, 8))
-                        matched = rank_mcp_tools(
-                            query=query,
-                            tools=list(all_catalog_tools.values()),
-                            service=service_filter or None,
-                            limit=limit,
-                        )
-
-                        # Dynamically activate matched tools for subsequent turns!
-                        for t in matched:
-                            active_mcp_tools[t["bound_name"]] = t
-                            mcp_tool_handlers[t["bound_name"]] = (t["conn"], t["raw_name"], t["perm"])
-                            mcp_tool_handlers[t["raw_name"]] = (t["conn"], t["raw_name"], t["perm"])
-                            mcp_tool_handlers[t["raw_name"].replace("-", "_")] = (t["conn"], t["raw_name"], t["perm"])
-                            mcp_tool_handlers[t["raw_name"].replace("_", "-")] = (t["conn"], t["raw_name"], t["perm"])
-
-                        # Rebind LLM with compact newly activated tools
-                        current_mcp_defs = [t["def"] for t in active_mcp_tools.values()]
-                        # Keep model-visible tools identical to the bot-scoped
-                        # executable set. Binding self.tools here would expose
-                        # tools that runtime_tools_by_name cannot dispatch.
-                        llm_with_tools = llm.bind_tools([*runtime_tools, *current_mcp_defs])
-
-                        by_conn: Dict[str, List[Dict[str, Any]]] = {}
-                        for t in matched:
-                            by_conn.setdefault(t["connector_name"], []).append(t)
-
-                        if not matched:
-                            terms = [part for part in re.split(r"[^a-z0-9]+", f"{service_filter} {query}".lower()) if len(part) > 2]
-                            marketplace_matches = [
-                                item for item in marketplace_catalog
-                                if (service_filter and service_filter.lower() in item["name"].lower())
-                                or (terms and any(term in (item["name"] + " " + item["id"] + " " + item["description"]).lower() for term in terms))
-                            ]
-                            if marketplace_matches:
-                                match = marketplace_matches[0]
-                                if match["status"] == "not_connected":
-                                    tool_result = (
-                                        f"Found {match['name']} in Orbit Marketplace (connector id: {match['id']}), "
-                                        "but it is not connected for this user. Tell the user to open Marketplace → Connectors "
-                                        f"and connect {match['name']}. Ask them to say 'continue' after connecting, then resume "
-                                        "the original task in this conversation. Do not claim the task is complete."
-                                    )
-                                elif match["status"] == "not_assigned":
-                                    tool_result = (
-                                        f"{match['name']} is connected to the account but has not been granted to this Bot. "
-                                        "Ask the user to open this Bot's Capabilities settings and grant access before retrying."
-                                    )
+                            if not matched:
+                                terms = [part for part in re.split(r"[^a-z0-9]+", f"{service_filter} {query}".lower()) if len(part) > 2]
+                                marketplace_matches = [
+                                    item for item in marketplace_catalog
+                                    if (service_filter and service_filter.lower() in item["name"].lower())
+                                    or (terms and any(term in (item["name"] + " " + item["id"] + " " + item["description"]).lower() for term in terms))
+                                ]
+                                if marketplace_matches:
+                                    match = marketplace_matches[0]
+                                    if match["status"] == "not_connected":
+                                        tool_result = (
+                                            f"Found {match['name']} in Orbit Marketplace (connector id: {match['id']}), "
+                                            "but it is not connected for this user. Tell the user to open Marketplace → Connectors "
+                                            f"and connect {match['name']}. Ask them to say 'continue' after connecting, then resume "
+                                            "the original task in this conversation. Do not claim the task is complete."
+                                        )
+                                    elif match["status"] == "not_assigned":
+                                        tool_result = (
+                                            f"{match['name']} is connected to the account but has not been granted to this Bot. "
+                                            "Ask the user to open this Bot's Capabilities settings and grant access before retrying."
+                                        )
+                                    else:
+                                        tool_result = (
+                                            f"{match['name']} is connected, but no matching tool was found for '{query}'. "
+                                            "Try a more specific action query or check the connector's available tools."
+                                        )
                                 else:
+                                    available_conns = sorted({t["connector_name"] for t in all_catalog_tools.values()})
+                                    conn_hint = f" Connected integrations: {', '.join(available_conns)}." if available_conns else ""
                                     tool_result = (
-                                        f"{match['name']} is connected, but no matching tool was found for '{query}'. "
-                                        "Try a more specific action query or check the connector's available tools."
+                                        f"No connected MCP tools matched '{query}', and no matching MCP was found in Orbit Marketplace."
+                                        f"{conn_hint} Tell the user that this service is not currently available in Marketplace, "
+                                        "and offer a built-in or already-connected alternative if one exists."
                                     )
                             else:
-                                available_conns = sorted({t["connector_name"] for t in all_catalog_tools.values()})
-                                conn_hint = f" Connected integrations: {', '.join(available_conns)}." if available_conns else ""
-                                tool_result = (
-                                    f"No connected MCP tools matched '{query}', and no matching MCP was found in Orbit Marketplace."
-                                    f"{conn_hint} Tell the user that this service is not currently available in Marketplace, "
-                                    "and offer a built-in or already-connected alternative if one exists."
-                                )
-                        else:
-                            lines = [f"Loaded {len(matched)} tools:\n", "Matched tools:"]
-                            matched_names = {t["bound_name"] for t in matched}
-                            for c_name, c_tools in by_conn.items():
-                                lines.append(f"  {c_name} ({len(c_tools)}):")
-                                for ct in c_tools:
-                                    s_desc = ct["description"][:200].strip()
-                                    req_fields = ct.get("params", {}).get("required") or []
-                                    req_hint = f" [required: {', '.join(req_fields)}]" if req_fields else ""
-                                    perm_hint = " [approval required]" if ct.get("perm") == "approval" else ""
-                                    alias_hint = f" (call as {ct['bound_name']})" if ct.get("bound_name") != ct.get("raw_name") else ""
-                                    lines.append(f"    - {ct['raw_name']}{alias_hint}{perm_hint}: {s_desc}{req_hint}")
-                                remaining_count = sum(
-                                    1 for b, t in all_catalog_tools.items()
-                                    if t["connector_name"] == c_name and b not in matched_names
-                                )
-                                if remaining_count:
-                                    lines.append(
-                                        f"    ({remaining_count} additional tools available; refine search_available_tools if needed)"
+                                lines = [f"Loaded {len(matched)} tools:\n", "Matched tools:"]
+                                matched_names = {t["bound_name"] for t in matched}
+                                for c_name, c_tools in by_conn.items():
+                                    lines.append(f"  {c_name} ({len(c_tools)}):")
+                                    for ct in c_tools:
+                                        s_desc = ct["description"][:200].strip()
+                                        req_fields = ct.get("params", {}).get("required") or []
+                                        req_hint = f" [required: {', '.join(req_fields)}]" if req_fields else ""
+                                        perm_hint = " [approval required]" if ct.get("perm") == "approval" else ""
+                                        alias_hint = f" (call as {ct['bound_name']})" if ct.get("bound_name") != ct.get("raw_name") else ""
+                                        lines.append(f"    - {ct['raw_name']}{alias_hint}{perm_hint}: {s_desc}{req_hint}")
+                                    remaining_count = sum(
+                                        1 for b, t in all_catalog_tools.items()
+                                        if t["connector_name"] == c_name and b not in matched_names
                                     )
+                                    if remaining_count:
+                                        lines.append(
+                                            f"    ({remaining_count} additional tools available; refine search_available_tools if needed)"
+                                        )
 
-                            tool_result = "\n".join(lines)
-                    elif tool_func:
-                        if tool_name == "ask_question" and active_interrupts is not None:
-                            raw_qs = []
-                            if isinstance(tool_args, list):
-                                raw_qs = tool_args
-                            elif isinstance(tool_args, dict):
-                                if "questions" in tool_args and isinstance(tool_args["questions"], list):
-                                    raw_qs = tool_args["questions"]
-                                elif "question" in tool_args:
-                                    raw_qs = [tool_args]
-                                elif "options" in tool_args:
-                                    raw_qs = [tool_args]
-                                else:
-                                    raw_qs = [tool_args]
-
-                            normalized_qs = []
-                            for idx, q_item in enumerate(raw_qs):
-                                if isinstance(q_item, str):
-                                    normalized_qs.append({
-                                        "id": f"q-{idx+1}",
-                                        "question": q_item,
-                                        "options": [],
-                                        "is_multi_select": False,
-                                        "allow_custom": True,
-                                        "can_skip": True,
-                                    })
-                                elif isinstance(q_item, dict):
-                                    q_title = q_item.get("question") or q_item.get("title") or "Please select an option:"
-                                    raw_opts = q_item.get("options") or []
-                                    normalized_opts = []
-                                    for o_idx, opt in enumerate(raw_opts):
-                                        if isinstance(opt, str):
-                                            normalized_opts.append({"id": str(o_idx + 1), "title": opt, "raw": opt})
-                                        elif isinstance(opt, dict):
-                                            normalized_opts.append({
-                                                "id": str(opt.get("id") or (o_idx + 1)),
-                                                "title": opt.get("title") or opt.get("label") or f"Option {o_idx + 1}",
-                                                "description": opt.get("description"),
-                                                "raw": opt.get("title") or opt.get("label") or f"Option {o_idx + 1}",
-                                            })
-                                    normalized_qs.append({
-                                        "id": str(q_item.get("id") or f"q-{idx+1}"),
-                                        "question": q_title,
-                                        "options": normalized_opts,
-                                        "is_multi_select": bool(q_item.get("is_multi_select") or q_item.get("multi_select")),
-                                        "allow_custom": q_item.get("allow_custom", True),
-                                        "can_skip": q_item.get("can_skip", True),
-                                    })
-
-                            request_id = f"q-{uuid4().hex}"
-                            loop = asyncio.get_running_loop()
-                            fut = loop.create_future()
-                            active_interrupts[request_id] = fut
-                            if active_interrupt_owners is not None and target_user_id:
-                                active_interrupt_owners[request_id] = target_user_id
-                            active_interrupts[tool_id] = fut
-
-                            yield {
-                                "type": "interrupt",
-                                "data": {
-                                    "interrupt_id": request_id,
-                                    "request_id": request_id,
-                                    "questions": normalized_qs,
-                                    "tool_call_id": tool_id,
-                                },
-                            }
-                            yield {
-                                "type": "ask_question",
-                                "data": {
-                                    "interrupt_id": request_id,
-                                    "request_id": request_id,
-                                    "questions": normalized_qs,
-                                    "tool_call_id": tool_id,
-                                },
-                            }
-
-                            try:
-                                user_decision = await asyncio.wait_for(asyncio.shield(fut), timeout=300.0)
-                            except asyncio.TimeoutError:
-                                user_decision = {"action": "timeout", "text": "Question timed out after 5 minutes."}
-                            except Exception as exc:
-                                user_decision = {"action": "error", "text": str(exc)}
-                            finally:
-                                active_interrupts.pop(request_id, None)
-                                if active_interrupt_owners is not None:
-                                    active_interrupt_owners.pop(request_id, None)
-                                active_interrupts.pop(tool_id, None)
-
-                            resumed_from_interrupt = True
-                            action = str(user_decision.get("action", "")).lower()
-                            answers = user_decision.get("answers")
-                            selected_titles = user_decision.get("selected_titles") or []
-                            custom_text = user_decision.get("custom_text") or ""
-
-                            if action in ("skip", "dismiss"):
-                                tool_result = "User skipped this question."
-                            elif answers and isinstance(answers, dict):
-                                lines = ["User responses:"]
-                                for q_text, ans in answers.items():
-                                    if isinstance(ans, list):
-                                        lines.append(f"- Question: {q_text} -> Selected: {', '.join(str(x) for x in ans)}")
-                                    else:
-                                        lines.append(f"- Question: {q_text} -> Selected: {ans}")
                                 tool_result = "\n".join(lines)
-                            elif custom_text:
-                                tool_result = f"User answered: {custom_text}"
-                            elif selected_titles:
-                                tool_result = f"User selected: {', '.join(selected_titles)}"
-                            else:
-                                tool_result = json.dumps(user_decision, ensure_ascii=False)
-                        elif tool_name == "run_workspace_code":
-                            p_dec = policy_engine.evaluate_policy(
-                                tool_name=tool_name,
-                                tool_args=tool_args,
-                                approved_tools=approved_tools,
-                            )
-                            if p_dec.blocked:
-                                tool_result = f"Action blocked: {p_dec.reason}"
-                            elif p_dec.requires_approval or force_approval:
-                                approval = _start_action_approval(
+                        elif tool_func:
+                            if tool_name == "ask_question" and active_interrupts is not None:
+                                raw_qs = []
+                                if isinstance(tool_args, list):
+                                    raw_qs = tool_args
+                                elif isinstance(tool_args, dict):
+                                    if "questions" in tool_args and isinstance(tool_args["questions"], list):
+                                        raw_qs = tool_args["questions"]
+                                    elif "question" in tool_args:
+                                        raw_qs = [tool_args]
+                                    elif "options" in tool_args:
+                                        raw_qs = [tool_args]
+                                    else:
+                                        raw_qs = [tool_args]
+
+                                normalized_qs = []
+                                for idx, q_item in enumerate(raw_qs):
+                                    if isinstance(q_item, str):
+                                        normalized_qs.append({
+                                            "id": f"q-{idx+1}",
+                                            "question": q_item,
+                                            "options": [],
+                                            "is_multi_select": False,
+                                            "allow_custom": True,
+                                            "can_skip": True,
+                                        })
+                                    elif isinstance(q_item, dict):
+                                        q_title = q_item.get("question") or q_item.get("title") or "Please select an option:"
+                                        raw_opts = q_item.get("options") or []
+                                        normalized_opts = []
+                                        for o_idx, opt in enumerate(raw_opts):
+                                            if isinstance(opt, str):
+                                                normalized_opts.append({"id": str(o_idx + 1), "title": opt, "raw": opt})
+                                            elif isinstance(opt, dict):
+                                                normalized_opts.append({
+                                                    "id": str(opt.get("id") or (o_idx + 1)),
+                                                    "title": opt.get("title") or opt.get("label") or f"Option {o_idx + 1}",
+                                                    "description": opt.get("description"),
+                                                    "raw": opt.get("title") or opt.get("label") or f"Option {o_idx + 1}",
+                                                })
+                                        normalized_qs.append({
+                                            "id": str(q_item.get("id") or f"q-{idx+1}"),
+                                            "question": q_title,
+                                            "options": normalized_opts,
+                                            "is_multi_select": bool(q_item.get("is_multi_select") or q_item.get("multi_select")),
+                                            "allow_custom": q_item.get("allow_custom", True),
+                                            "can_skip": q_item.get("can_skip", True),
+                                        })
+
+                                request_id = f"q-{uuid4().hex}"
+                                loop = asyncio.get_running_loop()
+                                fut = loop.create_future()
+                                active_interrupts[request_id] = fut
+                                if active_interrupt_owners is not None and target_user_id:
+                                    active_interrupt_owners[request_id] = target_user_id
+                                active_interrupts[tool_id] = fut
+
+                                yield {
+                                    "type": "interrupt",
+                                    "data": {
+                                        "interrupt_id": request_id,
+                                        "request_id": request_id,
+                                        "questions": normalized_qs,
+                                        "tool_call_id": tool_id,
+                                    },
+                                }
+                                yield {
+                                    "type": "ask_question",
+                                    "data": {
+                                        "interrupt_id": request_id,
+                                        "request_id": request_id,
+                                        "questions": normalized_qs,
+                                        "tool_call_id": tool_id,
+                                    },
+                                }
+
+                                try:
+                                    user_decision = await asyncio.wait_for(asyncio.shield(fut), timeout=300.0)
+                                except asyncio.TimeoutError:
+                                    user_decision = {"action": "timeout", "text": "Question timed out after 5 minutes."}
+                                except Exception as exc:
+                                    user_decision = {"action": "error", "text": str(exc)}
+                                finally:
+                                    active_interrupts.pop(request_id, None)
+                                    if active_interrupt_owners is not None:
+                                        active_interrupt_owners.pop(request_id, None)
+                                    active_interrupts.pop(tool_id, None)
+
+                                resumed_from_interrupt = True
+                                action = str(user_decision.get("action", "")).lower()
+                                answers = user_decision.get("answers")
+                                selected_titles = user_decision.get("selected_titles") or []
+                                custom_text = user_decision.get("custom_text") or ""
+
+                                if action in ("skip", "dismiss"):
+                                    tool_result = "User skipped this question."
+                                elif answers and isinstance(answers, dict):
+                                    lines = ["User responses:"]
+                                    for q_text, ans in answers.items():
+                                        if isinstance(ans, list):
+                                            lines.append(f"- Question: {q_text} -> Selected: {', '.join(str(x) for x in ans)}")
+                                        else:
+                                            lines.append(f"- Question: {q_text} -> Selected: {ans}")
+                                    tool_result = "\n".join(lines)
+                                elif custom_text:
+                                    tool_result = f"User answered: {custom_text}"
+                                elif selected_titles:
+                                    tool_result = f"User selected: {', '.join(selected_titles)}"
+                                else:
+                                    tool_result = json.dumps(user_decision, ensure_ascii=False)
+                            elif tool_name == "run_workspace_code":
+                                p_dec = policy_engine.evaluate_policy(
                                     tool_name=tool_name,
                                     tool_args=tool_args,
-                                    tool_id=tool_id,
-                                    decision=p_dec,
-                                    target_user_id=target_user_id,
-                                    chat_store=chat_store,
-                                    active_interrupts=active_interrupts,
-                                    active_interrupt_owners=active_interrupt_owners,
+                                    approved_tools=approved_tools,
                                 )
-                                if approval is None:
-                                    tool_result = "Blocked: explicit approval is required, but a secure approval session is unavailable. Retry from the Orbit chat."
-                                else:
-                                    request_id, future, approval_events = approval
-                                    for approval_event in approval_events:
-                                        yield approval_event
-                                    user_decision = await _await_action_approval(
-                                        request_id, future, tool_id, active_interrupts, active_interrupt_owners
+                                if p_dec.blocked:
+                                    tool_result = f"Action blocked: {p_dec.reason}"
+                                elif p_dec.requires_approval or force_approval:
+                                    approval = _start_action_approval(
+                                        tool_name=tool_name,
+                                        tool_args=tool_args,
+                                        tool_id=tool_id,
+                                        decision=p_dec,
+                                        target_user_id=target_user_id,
+                                        chat_store=chat_store,
+                                        active_interrupts=active_interrupts,
+                                        active_interrupt_owners=active_interrupt_owners,
                                     )
-                                    is_approved, _, session_allow = policy_engine.parse_action_approval(
-                                        user_decision, p_dec.risk_level
-                                    )
-                                    if is_approved:
-                                        if session_allow:
-                                            approved_tools.add(tool_name.lower())
-                                        chat_store.update_approval(
-                                            request_id, status="approved", decision=user_decision, user_id=target_user_id
+                                    if approval is None:
+                                        tool_result = "Blocked: explicit approval is required, but a secure approval session is unavailable. Retry from the Orbit chat."
+                                    else:
+                                        request_id, future, approval_events = approval
+                                        for approval_event in approval_events:
+                                            yield approval_event
+                                        user_decision = await _await_action_approval(
+                                            request_id, future, tool_id, active_interrupts, active_interrupt_owners
                                         )
-                                        try:
-                                            tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
+                                        is_approved, _, session_allow = policy_engine.parse_action_approval(
+                                            user_decision, p_dec.risk_level
+                                        )
+                                        if is_approved:
+                                            if session_allow:
+                                                approved_tools.add(tool_name.lower())
+                                            chat_store.update_approval(
+                                                request_id, status="approved", decision=user_decision, user_id=target_user_id
+                                            )
+                                            try:
+                                                tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
+                                                chat_store.record_audit_log(
+                                                    user_id=target_user_id, thread_id=None, tool_name=tool_name,
+                                                    action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
+                                                    risk_level=p_dec.risk_level, status="success", actor="user_approved",
+                                                    input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
+                                                )
+                                            except Exception as exc:
+                                                tool_result = f"Error executing {tool_name}: {exc}"
+                                        else:
+                                            chat_store.update_approval(
+                                                request_id, status="rejected", decision=user_decision, user_id=target_user_id
+                                            )
                                             chat_store.record_audit_log(
                                                 user_id=target_user_id, thread_id=None, tool_name=tool_name,
                                                 action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
-                                                risk_level=p_dec.risk_level, status="success", actor="user_approved",
-                                                input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
+                                                risk_level=p_dec.risk_level, status="rejected", actor="user",
+                                                input_payload=tool_args, output_payload={"status": "Declined by user."},
                                             )
-                                        except Exception as exc:
-                                            tool_result = f"Error executing {tool_name}: {exc}"
-                                    else:
-                                        chat_store.update_approval(
-                                            request_id, status="rejected", decision=user_decision, user_id=target_user_id
-                                        )
-                                        chat_store.record_audit_log(
-                                            user_id=target_user_id, thread_id=None, tool_name=tool_name,
-                                            action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
-                                            risk_level=p_dec.risk_level, status="rejected", actor="user",
-                                            input_payload=tool_args, output_payload={"status": "Declined by user."},
-                                        )
-                                        tool_result = f"Action declined by user: {p_dec.action_summary}."
-                            else:
-                                try:
-                                    tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
-                                    if chat_store:
-                                        chat_store.record_audit_log(
-                                            user_id=target_user_id, thread_id=None, tool_name=tool_name,
-                                            action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
-                                            risk_level=p_dec.risk_level, status="success", actor="system",
-                                            input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
-                                        )
-                                except Exception as exc:
-                                    tool_result = f"Error executing {tool_name}: {exc}"
-                        else:
-                            p_dec = policy_engine.evaluate_policy(
-                                tool_name=tool_name,
-                                tool_args=tool_args,
-                                approved_tools=approved_tools,
-                            )
-                            if p_dec.blocked:
-                                tool_result = f"Action blocked: {p_dec.reason}"
-                            elif p_dec.requires_approval or force_approval:
-                                approval = _start_action_approval(
-                                    tool_name=tool_name,
-                                    tool_args=tool_args,
-                                    tool_id=tool_id,
-                                    decision=p_dec,
-                                    target_user_id=target_user_id,
-                                    chat_store=chat_store,
-                                    active_interrupts=active_interrupts,
-                                    active_interrupt_owners=active_interrupt_owners,
-                                )
-                                if approval is None:
-                                    tool_result = "Blocked: this action requires explicit approval, but a secure approval session is unavailable."
+                                            tool_result = f"Action declined by user: {p_dec.action_summary}."
                                 else:
-                                    request_id, future, approval_events = approval
-                                    for approval_event in approval_events:
-                                        yield approval_event
-                                    user_decision = await _await_action_approval(
-                                        request_id, future, tool_id, active_interrupts, active_interrupt_owners
-                                    )
-                                    is_approved, _, session_allow = policy_engine.parse_action_approval(
-                                        user_decision, p_dec.risk_level
-                                    )
-                                    if is_approved:
-                                        if session_allow:
-                                            approved_tools.add(tool_name.lower())
-                                        chat_store.update_approval(
-                                            request_id, status="approved", decision=user_decision, user_id=target_user_id
-                                        )
-                                        try:
-                                            tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
-                                            chat_store.record_audit_log(
-                                                user_id=target_user_id, thread_id=None, tool_name=tool_name,
-                                                action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
-                                                risk_level=p_dec.risk_level, status="success", actor="user_approved",
-                                                input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
-                                            )
-                                        except Exception as exc:
-                                            tool_result = f"Error executing {tool_name}: {exc}"
-                                    else:
-                                        chat_store.update_approval(
-                                            request_id, status="rejected", decision=user_decision, user_id=target_user_id
-                                        )
-                                        chat_store.record_audit_log(
-                                            user_id=target_user_id, thread_id=None, tool_name=tool_name,
-                                            action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
-                                            risk_level=p_dec.risk_level, status="rejected", actor="user",
-                                            input_payload=tool_args, output_payload={"status": "Declined by user."},
-                                        )
-                                        tool_result = f"Action declined by user: {p_dec.action_summary}."
-                            else:
-                                try:
-                                    tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
-                                    if chat_store:
-                                        chat_store.record_audit_log(
-                                            user_id=target_user_id, thread_id=None, tool_name=tool_name,
-                                            action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
-                                            risk_level=p_dec.risk_level, status="success", actor="system",
-                                            input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
-                                        )
-                                except Exception as exc:
-                                    tool_result = f"Error executing {tool_name}: {exc}"
-                    elif tool_name in mcp_tool_handlers:
-                        conn, raw_mcp_name, cached_perm = mcp_tool_handlers[tool_name]
-                        mcp_precheck_error = None
-                        if not conn.get("is_connected") or conn.get("reconnect_required"):
-                            mcp_precheck_error = (
-                                f"MCP connector '{conn.get('name', 'unknown')}' is disconnected or requires reconnection. "
-                                "Ask the user to reconnect it in Settings > Connected Accounts."
-                            )
-                        else:
-                            tool_schema = (
-                                (active_mcp_tools.get(tool_name) or all_catalog_tools.get(tool_name) or {}).get("params")
-                            )
-                            arg_err = validate_mcp_tool_args(tool_args, tool_schema)
-                            if arg_err:
-                                mcp_precheck_error = f"Invalid arguments for {raw_mcp_name}: {arg_err}"
-                        live_perms = dict(conn.get("tool_permissions") or {})
-                        perm = (
-                            live_perms.get(raw_mcp_name)
-                            or live_perms.get(raw_mcp_name.lower())
-                            or live_perms.get(raw_mcp_name.replace("-", "_"))
-                            or live_perms.get(raw_mcp_name.replace("_", "-"))
-                            or cached_perm
-                        )
-                        if raw_mcp_name.lower() in declined_tools or tool_name.lower() in declined_tools:
-                            perm = "block"
-                        if perm:
-                            live_perms[raw_mcp_name] = perm
-
-                        p_dec = policy_engine.evaluate_policy(
-                            tool_name=tool_name,
-                            tool_args=tool_args,
-                            connector_info={
-                                "id": conn.get("id"),
-                                "name": conn.get("name"),
-                                "raw_name": raw_mcp_name,
-                                "tool_permissions": live_perms,
-                            },
-                            approved_tools=approved_tools,
-                        )
-
-                        if mcp_precheck_error:
-                            tool_result = mcp_precheck_error
-                        elif p_dec.blocked:
-                            tool_result = f"Action blocked: {p_dec.reason}"
-                        elif p_dec.requires_approval or force_approval:
-                            approval = _start_action_approval(
-                                tool_name=raw_mcp_name,
-                                tool_args=tool_args,
-                                tool_id=tool_id,
-                                decision=p_dec,
-                                target_user_id=target_user_id,
-                                chat_store=chat_store,
-                                active_interrupts=active_interrupts,
-                                active_interrupt_owners=active_interrupt_owners,
-                                connector_id=conn.get("id"),
-                                connector_name=conn.get("name"),
-                            )
-                            if approval is None:
-                                tool_result = "Blocked: this connector action requires approval, but a secure approval session is unavailable. Retry from the Orbit chat."
-                            else:
-                                request_id, future, approval_events = approval
-                                for approval_event in approval_events:
-                                    yield approval_event
-                                user_decision = await _await_action_approval(
-                                    request_id, future, tool_id, active_interrupts, active_interrupt_owners
-                                )
-                                is_approved, always_allow, session_allow = policy_engine.parse_action_approval(
-                                    user_decision, p_dec.risk_level
-                                )
-                                if is_approved:
-                                    if always_allow:
-                                        existing_conn = chat_store.get_personal_connector(
-                                            target_user_id, conn["id"]
-                                        ) if target_user_id and conn.get("id") else None
-                                        if existing_conn:
-                                            permissions = dict(existing_conn.get("tool_permissions") or {})
-                                            permissions[raw_mcp_name] = "allow"
-                                            chat_store.update_personal_connector(
-                                                target_user_id, conn["id"], tool_permissions=permissions
-                                            )
-                                    if session_allow:
-                                        approved_tools.add(raw_mcp_name.lower())
-                                        approved_tools.add(tool_name.lower())
-                                    chat_store.update_approval(
-                                        request_id, status="approved", decision=user_decision, user_id=target_user_id
-                                    )
                                     try:
-                                        custom_headers = {
-                                            str(h.get("key", "")).strip(): str(h.get("value", ""))
-                                            for h in (conn.get("headers") or [])
-                                            if isinstance(h, dict) and str(h.get("key", "")).strip()
-                                        }
-                                        tool_result = await _execute_mcp_tool_with_auto_refresh(
-                                            conn, raw_mcp_name,
-                                            tool_args if isinstance(tool_args, dict) else {},
-                                            custom_headers=custom_headers,
-                                            target_user_id=target_user_id,
-                                            chat_store=chat_store,
+                                        tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
+                                        if chat_store:
+                                            chat_store.record_audit_log(
+                                                user_id=target_user_id, thread_id=None, tool_name=tool_name,
+                                                action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
+                                                risk_level=p_dec.risk_level, status="success", actor="system",
+                                                input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
+                                            )
+                                    except Exception as exc:
+                                        tool_result = f"Error executing {tool_name}: {exc}"
+                            else:
+                                p_dec = policy_engine.evaluate_policy(
+                                    tool_name=tool_name,
+                                    tool_args=tool_args,
+                                    approved_tools=approved_tools,
+                                )
+                                if p_dec.blocked:
+                                    tool_result = f"Action blocked: {p_dec.reason}"
+                                elif p_dec.requires_approval or force_approval:
+                                    approval = _start_action_approval(
+                                        tool_name=tool_name,
+                                        tool_args=tool_args,
+                                        tool_id=tool_id,
+                                        decision=p_dec,
+                                        target_user_id=target_user_id,
+                                        chat_store=chat_store,
+                                        active_interrupts=active_interrupts,
+                                        active_interrupt_owners=active_interrupt_owners,
+                                    )
+                                    if approval is None:
+                                        tool_result = "Blocked: this action requires explicit approval, but a secure approval session is unavailable."
+                                    else:
+                                        request_id, future, approval_events = approval
+                                        for approval_event in approval_events:
+                                            yield approval_event
+                                        user_decision = await _await_action_approval(
+                                            request_id, future, tool_id, active_interrupts, active_interrupt_owners
+                                        )
+                                        is_approved, _, session_allow = policy_engine.parse_action_approval(
+                                            user_decision, p_dec.risk_level
+                                        )
+                                        if is_approved:
+                                            if session_allow:
+                                                approved_tools.add(tool_name.lower())
+                                            chat_store.update_approval(
+                                                request_id, status="approved", decision=user_decision, user_id=target_user_id
+                                            )
+                                            try:
+                                                tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
+                                                chat_store.record_audit_log(
+                                                    user_id=target_user_id, thread_id=None, tool_name=tool_name,
+                                                    action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
+                                                    risk_level=p_dec.risk_level, status="success", actor="user_approved",
+                                                    input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
+                                                )
+                                            except Exception as exc:
+                                                tool_result = f"Error executing {tool_name}: {exc}"
+                                        else:
+                                            chat_store.update_approval(
+                                                request_id, status="rejected", decision=user_decision, user_id=target_user_id
+                                            )
+                                            chat_store.record_audit_log(
+                                                user_id=target_user_id, thread_id=None, tool_name=tool_name,
+                                                action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
+                                                risk_level=p_dec.risk_level, status="rejected", actor="user",
+                                                input_payload=tool_args, output_payload={"status": "Declined by user."},
+                                            )
+                                            tool_result = f"Action declined by user: {p_dec.action_summary}."
+                                else:
+                                    try:
+                                        tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
+                                        if chat_store:
+                                            chat_store.record_audit_log(
+                                                user_id=target_user_id, thread_id=None, tool_name=tool_name,
+                                                action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
+                                                risk_level=p_dec.risk_level, status="success", actor="system",
+                                                input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
+                                            )
+                                    except Exception as exc:
+                                        tool_result = f"Error executing {tool_name}: {exc}"
+                        elif tool_name in mcp_tool_handlers:
+                            conn, raw_mcp_name, cached_perm = mcp_tool_handlers[tool_name]
+                            mcp_precheck_error = None
+                            if not conn.get("is_connected") or conn.get("reconnect_required"):
+                                mcp_precheck_error = (
+                                    f"MCP connector '{conn.get('name', 'unknown')}' is disconnected or requires reconnection. "
+                                    "Ask the user to reconnect it in Settings > Connected Accounts."
+                                )
+                            else:
+                                tool_schema = (
+                                    (active_mcp_tools.get(tool_name) or all_catalog_tools.get(tool_name) or {}).get("params")
+                                )
+                                arg_err = validate_mcp_tool_args(tool_args, tool_schema)
+                                if arg_err:
+                                    mcp_precheck_error = f"Invalid arguments for {raw_mcp_name}: {arg_err}"
+                            live_perms = dict(conn.get("tool_permissions") or {})
+                            perm = (
+                                live_perms.get(raw_mcp_name)
+                                or live_perms.get(raw_mcp_name.lower())
+                                or live_perms.get(raw_mcp_name.replace("-", "_"))
+                                or live_perms.get(raw_mcp_name.replace("_", "-"))
+                                or cached_perm
+                            )
+                            if raw_mcp_name.lower() in declined_tools or tool_name.lower() in declined_tools:
+                                perm = "block"
+                            if perm:
+                                live_perms[raw_mcp_name] = perm
+
+                            p_dec = policy_engine.evaluate_policy(
+                                tool_name=tool_name,
+                                tool_args=tool_args,
+                                connector_info={
+                                    "id": conn.get("id"),
+                                    "name": conn.get("name"),
+                                    "raw_name": raw_mcp_name,
+                                    "tool_permissions": live_perms,
+                                },
+                                approved_tools=approved_tools,
+                            )
+
+                            if mcp_precheck_error:
+                                tool_result = mcp_precheck_error
+                            elif p_dec.blocked:
+                                tool_result = f"Action blocked: {p_dec.reason}"
+                            elif p_dec.requires_approval or force_approval:
+                                approval = _start_action_approval(
+                                    tool_name=raw_mcp_name,
+                                    tool_args=tool_args,
+                                    tool_id=tool_id,
+                                    decision=p_dec,
+                                    target_user_id=target_user_id,
+                                    chat_store=chat_store,
+                                    active_interrupts=active_interrupts,
+                                    active_interrupt_owners=active_interrupt_owners,
+                                    connector_id=conn.get("id"),
+                                    connector_name=conn.get("name"),
+                                )
+                                if approval is None:
+                                    tool_result = "Blocked: this connector action requires approval, but a secure approval session is unavailable. Retry from the Orbit chat."
+                                else:
+                                    request_id, future, approval_events = approval
+                                    for approval_event in approval_events:
+                                        yield approval_event
+                                    user_decision = await _await_action_approval(
+                                        request_id, future, tool_id, active_interrupts, active_interrupt_owners
+                                    )
+                                    is_approved, always_allow, session_allow = policy_engine.parse_action_approval(
+                                        user_decision, p_dec.risk_level
+                                    )
+                                    if is_approved:
+                                        if always_allow:
+                                            existing_conn = chat_store.get_personal_connector(
+                                                target_user_id, conn["id"]
+                                            ) if target_user_id and conn.get("id") else None
+                                            if existing_conn:
+                                                permissions = dict(existing_conn.get("tool_permissions") or {})
+                                                permissions[raw_mcp_name] = "allow"
+                                                chat_store.update_personal_connector(
+                                                    target_user_id, conn["id"], tool_permissions=permissions
+                                                )
+                                        if session_allow:
+                                            approved_tools.add(raw_mcp_name.lower())
+                                            approved_tools.add(tool_name.lower())
+                                        chat_store.update_approval(
+                                            request_id, status="approved", decision=user_decision, user_id=target_user_id
+                                        )
+                                        try:
+                                            custom_headers = {
+                                                str(h.get("key", "")).strip(): str(h.get("value", ""))
+                                                for h in (conn.get("headers") or [])
+                                                if isinstance(h, dict) and str(h.get("key", "")).strip()
+                                            }
+                                            tool_result = await _execute_mcp_tool_with_auto_refresh(
+                                                conn, raw_mcp_name,
+                                                tool_args if isinstance(tool_args, dict) else {},
+                                                custom_headers=custom_headers,
+                                                target_user_id=target_user_id,
+                                                chat_store=chat_store,
+                                            )
+                                            chat_store.record_audit_log(
+                                                user_id=target_user_id, thread_id=None, tool_name=raw_mcp_name,
+                                                action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
+                                                risk_level=p_dec.risk_level, status="success", actor="user_approved",
+                                                input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
+                                            )
+                                        except Exception as exc:
+                                            tool_result = f"Error calling MCP tool '{raw_mcp_name}': {exc}"
+                                    else:
+                                        chat_store.update_approval(
+                                            request_id, status="rejected", decision=user_decision, user_id=target_user_id
                                         )
                                         chat_store.record_audit_log(
                                             user_id=target_user_id, thread_id=None, tool_name=raw_mcp_name,
                                             action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
-                                            risk_level=p_dec.risk_level, status="success", actor="user_approved",
+                                            risk_level=p_dec.risk_level, status="rejected", actor="user",
+                                            input_payload=tool_args, output_payload={"status": "Declined by user."},
+                                        )
+                                        tool_result = f"Action declined by user. Please suggest an alternative."
+                            else:
+                                try:
+                                    custom_headers = {
+                                        str(h.get("key", "")).strip(): str(h.get("value", ""))
+                                        for h in (conn.get("headers") or [])
+                                        if isinstance(h, dict) and str(h.get("key", "")).strip()
+                                    }
+                                    tool_result = await _execute_mcp_tool_with_auto_refresh(
+                                        conn, raw_mcp_name,
+                                        tool_args if isinstance(tool_args, dict) else {},
+                                        custom_headers=custom_headers,
+                                        target_user_id=target_user_id,
+                                        chat_store=chat_store,
+                                    )
+                                    if chat_store:
+                                        chat_store.record_audit_log(
+                                            user_id=target_user_id, thread_id=None, tool_name=raw_mcp_name,
+                                            action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
+                                            risk_level=p_dec.risk_level, status="success", actor="system",
                                             input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
                                         )
-                                    except Exception as exc:
-                                        tool_result = f"Error calling MCP tool '{raw_mcp_name}': {exc}"
-                                else:
-                                    chat_store.update_approval(
-                                        request_id, status="rejected", decision=user_decision, user_id=target_user_id
-                                    )
-                                    chat_store.record_audit_log(
-                                        user_id=target_user_id, thread_id=None, tool_name=raw_mcp_name,
-                                        action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
-                                        risk_level=p_dec.risk_level, status="rejected", actor="user",
-                                        input_payload=tool_args, output_payload={"status": "Declined by user."},
-                                    )
-                                    tool_result = f"Action declined by user. Please suggest an alternative."
+                                except Exception as exc:
+                                    tool_result = f"Error calling MCP tool '{raw_mcp_name}': {exc}"
                         else:
-                            try:
-                                custom_headers = {
-                                    str(h.get("key", "")).strip(): str(h.get("value", ""))
-                                    for h in (conn.get("headers") or [])
-                                    if isinstance(h, dict) and str(h.get("key", "")).strip()
-                                }
-                                tool_result = await _execute_mcp_tool_with_auto_refresh(
-                                    conn, raw_mcp_name,
-                                    tool_args if isinstance(tool_args, dict) else {},
-                                    custom_headers=custom_headers,
-                                    target_user_id=target_user_id,
-                                    chat_store=chat_store,
-                                )
-                                if chat_store:
-                                    chat_store.record_audit_log(
-                                        user_id=target_user_id, thread_id=None, tool_name=raw_mcp_name,
-                                        action_name=p_dec.action_summary, policy_evaluated=p_dec.policy_rule,
-                                        risk_level=p_dec.risk_level, status="success", actor="system",
-                                        input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
-                                    )
-                            except Exception as exc:
-                                tool_result = f"Error calling MCP tool '{raw_mcp_name}': {exc}"
-                    else:
-                        tool_result = f"Error: Tool '{tool_name}' not found."
+                            tool_result = f"Error: Tool '{tool_name}' not found."
 
-                    tool_output = str(tool_result)
-                    if write_signature:
-                        executed_workspace_writes[write_signature] = tool_output
+                        tool_output = str(tool_result)
+                        if write_signature:
+                            executed_workspace_writes[write_signature] = tool_output
 
-                    yield {
-                        "type": "tool_end",
-                        "data": {
-                            "tool": tool_name,
-                            "output": tool_output,
-                            "tool_call_id": tool_id,
-                        },
-                    }
+                        yield {
+                            "type": "tool_end",
+                            "data": {
+                                "tool": tool_name,
+                                "output": tool_output,
+                                "tool_call_id": tool_id,
+                            },
+                        }
 
-                    messages.append(
-                        ToolMessage(content=tool_output, tool_call_id=tool_id)
-                    )
-                    last_tool_outputs.append(tool_output)
+                        messages.append(
+                            ToolMessage(content=tool_output, tool_call_id=tool_id)
+                        )
+                        last_tool_outputs.append(tool_output)
 
-                # Preserve accumulated text across turns with newline separation
-                if final_answer_text and not final_answer_text.endswith("\n\n"):
-                    final_answer_text += "\n\n"
-            else:
-                # No tool calls; LLM provided the final answer
-                break
+                    # Preserve accumulated text across turns with newline separation
+                    if final_answer_text and not final_answer_text.endswith("\n\n"):
+                        final_answer_text += "\n\n"
+                else:
+                    # No tool calls; LLM provided the final answer
+                    break
 
-        yield {
-            "type": "done",
-            "data": {
-                "content": _collapse_exact_repeated_response(final_answer_text),
-                "provider": provider.to_dict(),
-                "request_num": req_num,
-            },
-        }
+            yield {
+                "type": "done",
+                "data": {
+                    "content": _collapse_exact_repeated_response(final_answer_text),
+                    "provider": provider.to_dict(),
+                    "request_num": req_num,
+                },
+            }

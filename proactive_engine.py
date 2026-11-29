@@ -1938,6 +1938,8 @@ class ProactiveEngine:
                         chat_store=self.chat_store,
                         active_interrupts=active_interrupts,
                         force_approval=bool(routine.get("require_approval")),
+                        bot_id=None,
+                        thread_id=None,
                     ):
                         event_type = agent_event.get("type")
                         event_data = agent_event.get("data", {})

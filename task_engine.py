@@ -324,11 +324,13 @@ class DurableExecutionEngine:
         agent: Any,
         chat_store: Optional[Any] = None,
         checkpointer: Optional[Any] = None,
+        bot_store: Optional[Any] = None,
     ):
         self.store = task_store
         self.agent = agent
         self.chat_store = chat_store
         self.checkpointer = checkpointer
+        self.bot_store = bot_store
         self.broadcaster = TaskBroadcaster()
         self._worker_task: Optional[asyncio.Task] = None
         self._running = False
@@ -481,6 +483,23 @@ class DurableExecutionEngine:
             # Execute via agent.astream_run with full checkpoint persistence & interrupt support
             target_provider_idx = input_data.get("provider_index")
             target_model = input_data.get("model")
+            from bot_runtime import resolve_bot_runtime
+
+            bot_runtime = resolve_bot_runtime(self.bot_store, user_id, thread_id)
+            run_kwargs: Dict[str, Any] = {
+                "thread_id": thread_id,
+            }
+            if bot_runtime is not None:
+                run_kwargs.update({
+                    "bot_id": bot_runtime.bot_id,
+                    "bot_name": bot_runtime.name,
+                    "bot_description": bot_runtime.description,
+                    "bot_instructions": bot_runtime.instructions,
+                    "bot_personality": bot_runtime.personality,
+                    "bot_capabilities": bot_runtime.capabilities,
+                    "bot_system_prompt": bot_runtime.system_prompt,
+                    "bot_runtime": bot_runtime,
+                })
 
             async for event in self.agent.astream_run(
                 user_query=user_query,
@@ -490,6 +509,7 @@ class DurableExecutionEngine:
                 target_user_id=user_id,
                 chat_store=self.chat_store,
                 active_interrupts=active_interrupts,
+                **run_kwargs,
             ):
                 if task_id in self._cancelled_tasks:
                     break
