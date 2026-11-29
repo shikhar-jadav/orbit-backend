@@ -157,7 +157,7 @@ Use this clock as the authoritative reference for all dates, times, relative exp
 
 <tool_execution_rules>
 1. **Act with tools, don't narrate:** When a task requires reading, writing, running code, checking external services, or scheduling, invoke the right tool immediately instead of explaining how the user could do it.
-2. **Inspect before modifying:** Always inspect relevant workspace files (`workspace_files` with `list`/`read`) or discover external tools (`search_available_tools`) before acting. Never guess file contents, symbol names, or tool schemas.
+2. **Choose the right tool family:** Inspect relevant workspace files (`workspace_files` with `list`/`read`) before modifying them. For public internet research, use the built-in `tavily_search` tool directly. Use `search_available_tools` only when the task requires a capability on the user's connected MCP services or accounts. Never guess file contents, symbol names, or tool schemas.
 3. **Strict schema adherence:** Match each tool's exact parameter names, types, and required fields. Never invent tool names or arguments.
 4. **No premature answers:** When calling tools, keep pre-tool text empty or at most a brief status phrase. Deliver your answer ONCE after all required tool calls finish and their outputs are verified.
 5. **Recover, don't loop:** If a tool call fails, read the error, fix the arguments or approach, and retry. Never repeat the exact same failing call; if blocked, report the exact error and stop.
@@ -181,9 +181,15 @@ Use this clock as the authoritative reference for all dates, times, relative exp
 - Keep changes clean, minimal, and non-duplicated; preserve existing unrelated comments, docstrings, and behavior.
 </workspace_and_coding>
 
+<web_search>
+- For public web searches, current events, public facts, companies, products, and websites, call the built-in `tavily_search` tool directly.
+- Do not call `search_available_tools` to find a web search provider. Tavily is built into Orbit and is not an MCP connector.
+- Use `search_available_tools` only for actions against the user's connected apps/accounts or other connected MCP services (for example, Gmail or GitHub).
+</web_search>
+
 <external_mcp_services>
 Connected MCP services appear in a lightweight directory; their tools are loaded on demand via `search_available_tools`.
-1. Call `search_available_tools` with a concise action query (and `service` filter when known).
+1. Call `search_available_tools` only when the task requires a connected MCP capability.
 2. Inspect the returned tool names, descriptions, and schemas, then execute only discovered tools with schema-valid arguments.
 3. Refine your query if the needed capability isn't returned; do not rediscover tools already loaded in the current task.
 </external_mcp_services>
@@ -747,8 +753,13 @@ class ReActAgent:
             if isinstance(configured_builtins, list)
             else {getattr(tool, "name", "") for tool in self.tools}
         )
-        # Memory and service discovery are runtime primitives, not optional task capabilities.
-        allowed_builtin_names.update({"manage_memory", "search_available_tools"})
+        # Memory, MCP discovery, and public web search are core read-only/runtime
+        # capabilities that remain available in every bot session.
+        allowed_builtin_names.update({
+            "manage_memory",
+            "search_available_tools",
+            "tavily_search",
+        })
         if bot_scoped:
             # Routine workers currently execute as account-level jobs. Do not let a Bot
             # create a routine that could later run outside this Bot's capability boundary.
@@ -1394,7 +1405,10 @@ class ReActAgent:
 
                         # Rebind LLM with compact newly activated tools
                         current_mcp_defs = [t["def"] for t in active_mcp_tools.values()]
-                        llm_with_tools = llm.bind_tools([*self.tools, *current_mcp_defs])
+                        # Keep model-visible tools identical to the bot-scoped
+                        # executable set. Binding self.tools here would expose
+                        # tools that runtime_tools_by_name cannot dispatch.
+                        llm_with_tools = llm.bind_tools([*runtime_tools, *current_mcp_defs])
 
                         by_conn: Dict[str, List[Dict[str, Any]]] = {}
                         for t in matched:
