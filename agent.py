@@ -673,6 +673,7 @@ class ReActAgent:
         bot_id: Optional[str] = None,
         bot_instructions: Optional[str] = None,
         bot_personality: Optional[str] = None,
+        bot_capabilities: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Asynchronously streams tokens and tool execution events for SSE.
@@ -689,6 +690,29 @@ class ReActAgent:
         # Prepare message history & per-user personal skills / MCP connectors
         active_prompt = get_dynamic_system_prompt(self.system_prompt)
         memory_user_id = f"{target_user_id}:bot:{bot_id}" if target_user_id and bot_id else target_user_id
+        capability_config = bot_capabilities if isinstance(bot_capabilities, dict) else {}
+        bot_scoped = bool(bot_id)
+        configured_builtins = capability_config.get("builtin_tools")
+        allowed_builtin_names = (
+            {str(name) for name in configured_builtins if isinstance(name, str)}
+            if isinstance(configured_builtins, list)
+            else {getattr(tool, "name", "") for tool in self.tools}
+        )
+        # Memory and service discovery are runtime primitives, not optional task capabilities.
+        allowed_builtin_names.update({"manage_memory", "search_available_tools"})
+        runtime_tools = [tool for tool in self.tools if getattr(tool, "name", "") in allowed_builtin_names]
+        runtime_tools_by_name = {tool.name: tool for tool in runtime_tools}
+        allowed_connector_ids = {
+            str(value) for value in (capability_config.get("connector_ids") or [])
+            if isinstance(value, str) and value.strip()
+        }
+        allowed_skill_ids = {
+            str(value) for value in (capability_config.get("skill_ids") or [])
+            if isinstance(value, str) and value.strip()
+        }
+        bot_tool_permissions = capability_config.get("tool_permissions") or {}
+        if not isinstance(bot_tool_permissions, dict):
+            bot_tool_permissions = {}
         if bot_instructions:
             active_prompt += (
                 "\n\n### Bot Identity & Standing Instructions\n"
@@ -715,11 +739,16 @@ class ReActAgent:
                         continue
                     linked = personal_by_marketplace_id.get(str(connector.get("id") or ""))
                     connected = bool(linked and linked.get("is_connected") and not linked.get("reconnect_required"))
+                    connector_id = str(connector.get("id") or "")
+                    assigned = not bot_scoped or connector_id in allowed_connector_ids
                     marketplace_catalog.append({
-                        "id": str(connector.get("id") or ""),
-                        "name": str(connector.get("name") or connector.get("id") or ""),
+                        "id": connector_id,
+                        "name": str(connector.get("name") or connector_id),
                         "description": str(connector.get("description") or "")[:180],
-                        "status": "connected" if connected else "not_connected",
+                        "status": (
+                            "not_connected" if not connected
+                            else ("connected" if assigned else "not_assigned")
+                        ),
                     })
                 if marketplace_catalog:
                     directory = [
@@ -731,8 +760,9 @@ class ReActAgent:
                         "When a task needs an external service, check this directory. If listed and connected, "
                         "discover its tools with search_available_tools. If listed but not connected, tell the user "
                         "which service to connect in Marketplace and ask them to say 'continue' after connecting; "
-                        "do not pretend the task is complete. If no matching service is listed, explain that the "
-                        "required MCP is not currently in Orbit Marketplace.\n"
+                        "do not pretend the task is complete. If it is connected but not assigned to this Bot, "
+                        "ask the user to grant it in this Bot's Capabilities settings. If no matching service is listed, "
+                        "explain that the required MCP is not currently in Orbit Marketplace.\n"
                         + "\n".join(directory)
                     )
             except Exception as directory_error:
@@ -867,6 +897,8 @@ class ReActAgent:
                 installed_skills = await asyncio.to_thread(
                     get_installed_skill_ids, chat_store=chat_store, user_id=target_user_id
                 )
+                if bot_scoped:
+                    installed_skills = set(installed_skills).intersection(allowed_skill_ids)
                 if installed_skills:
                     active_prompt += f"\n\n[Active Marketplace Skills: {', '.join(sorted(list(installed_skills))[:20])}]"
             except Exception:
@@ -875,7 +907,9 @@ class ReActAgent:
             try:
                 personal_skills = await asyncio.to_thread(chat_store.get_personal_skills, target_user_id)
                 active_skills = [
-                    s for s in personal_skills if s.get("is_enabled") and not s.get("is_draft")
+                    s for s in personal_skills
+                    if s.get("is_enabled") and not s.get("is_draft")
+                    and (not bot_scoped or str(s.get("id") or "") in allowed_skill_ids)
                 ]
                 if active_skills:
                     skill_blocks: List[str] = []
@@ -912,14 +946,27 @@ class ReActAgent:
                 for conn in connectors:
                     if not conn.get("is_connected") or conn.get("reconnect_required"):
                         continue
+                    connector_id = str(conn.get("id") or "")
+                    marketplace_id = str((conn.get("advanced") or {}).get("marketplace_id") or "")
+                    if bot_scoped and connector_id not in allowed_connector_ids and marketplace_id not in allowed_connector_ids:
+                        continue
                     perms = conn.get("tool_permissions") or {}
                     for tool_def in conn.get("tools") or []:
                         raw_name = str(tool_def.get("name", "")).strip()
                         if not raw_name:
                             continue
                         is_read_only = bool(tool_def.get("readOnlyHint") or tool_def.get("read_only"))
+                        permission_keys = (
+                            f"{connector_id}:{raw_name}",
+                            f"{marketplace_id}:{raw_name}" if marketplace_id else "",
+                        )
+                        bot_override = next(
+                            (bot_tool_permissions.get(key) for key in permission_keys if key and bot_tool_permissions.get(key) in {"allow", "approval", "block"}),
+                            None,
+                        )
                         perm = (
-                            perms.get(raw_name)
+                            bot_override
+                            or perms.get(raw_name)
                             or perms.get(raw_name.lower())
                             or perms.get(raw_name.replace("-", "_"))
                             or perms.get(raw_name.replace("_", "-"))
@@ -1055,7 +1102,7 @@ class ReActAgent:
             },
         }
 
-        llm_with_tools = llm.bind_tools([*self.tools, *mcp_tool_defs])
+        llm_with_tools = llm.bind_tools([*runtime_tools, *mcp_tool_defs])
 
         # 2. ReAct Streaming Loop
         final_answer_text = ""
@@ -1140,7 +1187,7 @@ class ReActAgent:
                             },
                         }
                         current_mcp_defs = [t["def"] for t in active_mcp_tools.values()]
-                        llm_with_tools = llm.bind_tools([*self.tools, *current_mcp_defs])
+                        llm_with_tools = llm.bind_tools([*runtime_tools, *current_mcp_defs])
                         gathered = None
                         retry_count = 0
                         continue
@@ -1204,7 +1251,7 @@ class ReActAgent:
                     }
 
                     # Execute tool (local ReAct tool or connected personal MCP tool)
-                    tool_func = self.tools_by_name.get(tool_name)
+                    tool_func = runtime_tools_by_name.get(tool_name)
                     if tool_name == "search_available_tools":
                         query = str(tool_args.get("query", "") if isinstance(tool_args, dict) else "").strip()
                         service_filter = str(tool_args.get("service", "") if isinstance(tool_args, dict) else "").strip()
@@ -1248,6 +1295,11 @@ class ReActAgent:
                                         "but it is not connected for this user. Tell the user to open Marketplace → Connectors "
                                         f"and connect {match['name']}. Ask them to say 'continue' after connecting, then resume "
                                         "the original task in this conversation. Do not claim the task is complete."
+                                    )
+                                elif match["status"] == "not_assigned":
+                                    tool_result = (
+                                        f"{match['name']} is connected to the account but has not been granted to this Bot. "
+                                        "Ask the user to open this Bot's Capabilities settings and grant access before retrying."
                                     )
                                 else:
                                     tool_result = (
