@@ -5602,7 +5602,9 @@ async def agui_endpoint(
 
     user_message_record = chat_store.add_message(thread_id, "user", user_message)
     agent.save_user_checkpoint(thread_id, user_message)
-    active_thread_id_var.set(thread_id)
+    active_thread_id_var.set(
+        f"bot_{bot_config['id']}" if bot_config else str(thread_id)
+    )
     settings = chat_store.get_settings(user_id=user_id)
     target_model = settings["model"]
     target_provider_index = settings["provider_index"]

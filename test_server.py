@@ -187,6 +187,7 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
         class StubAgent:
             def __init__(self):
                 self.last_run_kwargs = None
+                self.last_thread_context = None
 
             def get_thread_history(self, thread_id):
                 return []
@@ -199,6 +200,7 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
 
             async def astream_run(self, **kwargs):
                 self.last_run_kwargs = kwargs
+                self.last_thread_context = server.active_thread_id_var.get()
                 yield {"type": "provider_selected", "data": {"provider": "Test", "model": "mock"}}
                 yield {"type": "token", "data": {"token": "Hello"}}
                 yield {"type": "done", "data": {"content": "Hello"}}
@@ -262,6 +264,10 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             server.agent.last_run_kwargs["bot_personality"],
             "Concise and methodical.",
+        )
+        self.assertEqual(
+            server.agent.last_thread_context,
+            f"bot_{bot['id']}",
         )
 
 
