@@ -16,6 +16,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import server
 from chat_store import PostgresChatStore
+from bot_store import BotStore
 from test_database import IsolatedPostgresDatabase
 from config_manager import RoundRobinProviderManager
 from agent import ReActAgent
@@ -173,15 +174,20 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
         self.original_store = server.chat_store
         self.original_agent = server.agent
         self.original_manager = server.provider_manager
+        self.original_bot_store = server.bot_store
         self.test_database = IsolatedPostgresDatabase()
         self.temp_dir = tempfile.TemporaryDirectory()
         server.chat_store = PostgresChatStore(self.test_database.database)
+        server.bot_store = BotStore(self.test_database.database)
         self.test_user, self.thread = _make_isolated_user_and_thread(server.chat_store)
         server.provider_manager = RoundRobinProviderManager(
             env_dict={"API_KEY1": "test-key", "MODEL1": "test-model"}
         )
 
         class StubAgent:
+            def __init__(self):
+                self.last_run_kwargs = None
+
             def get_thread_history(self, thread_id):
                 return []
 
@@ -192,6 +198,7 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
                 pass
 
             async def astream_run(self, **kwargs):
+                self.last_run_kwargs = kwargs
                 yield {"type": "provider_selected", "data": {"provider": "Test", "model": "mock"}}
                 yield {"type": "token", "data": {"token": "Hello"}}
                 yield {"type": "done", "data": {"content": "Hello"}}
@@ -202,6 +209,7 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
         server.chat_store = self.original_store
         server.agent = self.original_agent
         server.provider_manager = self.original_manager
+        server.bot_store = self.original_bot_store
         self.test_database.close()
         self.temp_dir.cleanup()
 
@@ -226,6 +234,35 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
         self.assertIn("TEXT_MESSAGE_CONTENT", [event["type"] for event in events])
         self.assertIn("RUN_FINISHED", [event["type"] for event in events])
         self.assertIn("CUSTOM", [event["type"] for event in events])
+
+    async def test_bot_thread_passes_isolated_identity_to_agent(self):
+        bot = server.bot_store.create_bot(
+            str(self.test_user["user_id"]), "Research Bot",
+            "Research carefully and cite sources.",
+            description="Research assistant",
+            personality="Concise and methodical.",
+        )
+        bot_thread = server.bot_store.create_bot_thread(
+            str(self.test_user["user_id"]), bot["id"]
+        )
+        run_input = server.RunAgentInput(
+            threadId=bot_thread["thread_id"],
+            runId="run-bot-test",
+            messages=[{"id": "user-bot-1", "role": "user", "content": "Research this"}],
+        )
+        response = await server.agui_endpoint(run_input, current_user=self.test_user)
+        async for _chunk in response.body_iterator:
+            pass
+
+        self.assertEqual(server.agent.last_run_kwargs["bot_id"], bot["id"])
+        self.assertEqual(
+            server.agent.last_run_kwargs["bot_instructions"],
+            "Research carefully and cite sources.",
+        )
+        self.assertEqual(
+            server.agent.last_run_kwargs["bot_personality"],
+            "Concise and methodical.",
+        )
 
 
 class TestConversationVersionEndpoints(unittest.IsolatedAsyncioTestCase):

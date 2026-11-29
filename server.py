@@ -5639,6 +5639,7 @@ async def agui_endpoint(
                 active_interrupt_owners=ACTIVE_CHAT_INTERRUPT_OWNERS,
                 bot_id=str(bot_config["id"]) if bot_config else None,
                 bot_instructions=str(bot_config["instructions"]) if bot_config else None,
+                bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
             ):
                 event_type = event.get("type")
                 data = event.get("data", {})
@@ -6782,6 +6783,7 @@ async def regenerate_chat_endpoint(
                 active_interrupt_owners=ACTIVE_CHAT_INTERRUPT_OWNERS,
                 bot_id=str(bot_config["id"]) if bot_config else None,
                 bot_instructions=str(bot_config["instructions"]) if bot_config else None,
+                bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
             ):
                 event_type = event.get("type")
                 data = event.get("data", {})

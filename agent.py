@@ -672,6 +672,7 @@ class ReActAgent:
         force_approval: bool = False,
         bot_id: Optional[str] = None,
         bot_instructions: Optional[str] = None,
+        bot_personality: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Asynchronously streams tokens and tool execution events for SSE.
@@ -694,6 +695,11 @@ class ReActAgent:
                 "You are the user's named Orbit bot. Follow these standing instructions for every task, "
                 "while respecting system safety rules, user permissions, and action approvals:\n"
                 + str(bot_instructions).strip()[:12000]
+            )
+        if bot_personality:
+            active_prompt += (
+                "\n\n### Bot Personality & Working Style\n"
+                + str(bot_personality).strip()[:4000]
             )
         marketplace_catalog: List[Dict[str, Any]] = []
         if chat_store is not None and target_user_id:
