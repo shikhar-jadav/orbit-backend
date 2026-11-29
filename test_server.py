@@ -309,6 +309,14 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
             ["workspace_files"],
         )
         self.assertEqual(
+            server.agent.last_run_kwargs["bot_capabilities"]["skill_ids"],
+            ["code-review"],
+        )
+        self.assertEqual(
+            server.agent.last_run_kwargs["bot_capabilities"]["tool_permissions"],
+            {"github:create_issue": "approval"},
+        )
+        self.assertEqual(
             server.agent.last_thread_context,
             f"bot_{bot['id']}",
         )
