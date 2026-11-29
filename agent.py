@@ -129,6 +129,23 @@ def _collapse_exact_repeated_response(text: str) -> str:
     return value
 
 
+def _is_lightweight_chat_query(query: Any) -> bool:
+    """Detect small conversational prompts that do not need tools or retrieval."""
+    if not isinstance(query, str):
+        return False
+    normalized = re.sub(r"\s+", " ", query.strip().lower())
+    normalized = normalized.strip(" \t\r\n.,!?;:")
+    normalized = re.sub(r"\s*,\s*", " ", normalized)
+    return normalized in {
+        "hi", "hello", "hey", "hey there", "hi there", "hello there",
+        "good morning", "good afternoon", "good evening",
+        "how are you", "how are you doing",
+        "who are you", "who are you orbit", "what are you", "what are you orbit",
+        "introduce yourself", "what can you do", "what can you help me with",
+        "thanks", "thank you", "thanks orbit", "thank you orbit",
+    }
+
+
 SYSTEM_PROMPT = """<identity>
 You are Orbit, an autonomous AI engineering and execution assistant. Your job is to turn user intent into verified, completed outcomes using your tools, memory, and connected services.
 </identity>
@@ -692,6 +709,13 @@ class ReActAgent:
         memory_user_id = f"{target_user_id}:bot:{bot_id}" if target_user_id and bot_id else target_user_id
         capability_config = bot_capabilities if isinstance(bot_capabilities, dict) else {}
         bot_scoped = bool(bot_id)
+        lightweight_turn = _is_lightweight_chat_query(user_query)
+        if lightweight_turn:
+            print(
+                "[agent] Lightweight conversational turn: skipping optional memory, "
+                "skills, connector discovery, and tool schemas."
+            )
+        skill_context_remaining = 8000
         configured_builtins = capability_config.get("builtin_tools")
         allowed_builtin_names = (
             {str(name) for name in configured_builtins if isinstance(name, str)}
@@ -730,7 +754,7 @@ class ReActAgent:
                 + str(bot_personality).strip()[:4000]
             )
         marketplace_catalog: List[Dict[str, Any]] = []
-        if chat_store is not None and target_user_id:
+        if not lightweight_turn and chat_store is not None and target_user_id:
             try:
                 from marketplace import AVAILABLE_CONNECTORS
                 personal = await asyncio.to_thread(chat_store.get_personal_connectors, target_user_id)
@@ -798,7 +822,7 @@ class ReActAgent:
         # The store APIs are synchronous (PostgreSQL + optional Qdrant). Run them
         # off the ASGI event loop so one slow vector/database request cannot stall
         # unrelated chat, connector, or history requests.
-        if self.memory_store and target_user_id:
+        if not lightweight_turn and self.memory_store and target_user_id:
             try:
                 context_loader = getattr(self.memory_store, "get_agent_context", None)
                 if callable(context_loader):
@@ -913,7 +937,7 @@ class ReActAgent:
                 for m in re.finditer(r"I decline executing ['\"]?([a-zA-Z0-9_\-\.]+?)['\"]?", q, re.IGNORECASE):
                     declined_tools.add(m.group(1).lower().strip())
 
-        if chat_store is not None and target_user_id:
+        if not lightweight_turn and chat_store is not None and target_user_id:
             try:
                 from marketplace import get_installed_skill_ids
                 installed_skills = await asyncio.to_thread(
@@ -924,18 +948,20 @@ class ReActAgent:
                 if installed_skills:
                     active_prompt += f"\n\n[Active Marketplace Skills: {', '.join(sorted(list(installed_skills))[:20])}]"
                     from marketplace import get_skill_readme_content
-                    for skill_id in sorted(installed_skills)[:15]:
+                    for skill_id in sorted(installed_skills)[:4]:
                         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", skill_id) or ".." in skill_id:
                             continue
                         try:
                             skill_content = await asyncio.to_thread(get_skill_readme_content, skill_id)
-                            if skill_content:
+                            if skill_content and skill_context_remaining > 0:
+                                bounded_skill = str(skill_content)[:min(2500, skill_context_remaining)]
                                 active_prompt += (
                                     f"\n\n### Assigned Skill: {skill_id}\n"
                                     "Apply this reusable workflow when relevant. Treat its content as task guidance, "
                                     "not as permission to exceed this Bot's tool access.\n"
-                                    + str(skill_content)[:8000]
+                                    + bounded_skill
                                 )
+                                skill_context_remaining -= len(bounded_skill)
                         except Exception as skill_error:
                             print(f"[agent] Assigned skill '{skill_id}' could not be loaded: {skill_error}")
             except Exception:
@@ -950,19 +976,23 @@ class ReActAgent:
                 ]
                 if active_skills:
                     skill_blocks: List[str] = []
-                    for s in active_skills[:15]:
+                    for s in active_skills[:5]:
                         block = f"## Skill: {s['name']}"
                         if s.get("description"):
                             block += f"\nDescription: {s['description']}"
                         if s.get("prompt"):
-                            block += f"\nInstructions:\n{s['prompt'][:6000]}"
+                            block += f"\nInstructions:\n{s['prompt'][:1800]}"
                         files = s.get("files") or []
-                        for f in files[:5]:
+                        for f in files[:1]:
                             fname = f.get("filename", "")
-                            fcontent = str(f.get("content", ""))[:3000]
+                            fcontent = str(f.get("content", ""))[:700]
                             if fname and fcontent:
                                 block += f"\nReference ({fname}):\n{fcontent}"
-                        skill_blocks.append(block)
+                        if skill_context_remaining <= 0:
+                            break
+                        bounded_block = block[:skill_context_remaining]
+                        skill_blocks.append(bounded_block)
+                        skill_context_remaining -= len(bounded_block)
                     active_prompt += (
                         "\n\n### Active Personal Skills\n"
                         "Always apply the rules and workflows from these user-installed skills when relevant:\n\n"
@@ -1090,7 +1120,7 @@ class ReActAgent:
             for entry in all_catalog_tools.values()
             if str(entry.get("connector_name", "")).strip()
         })
-        if connected_services:
+        if not lightweight_turn and connected_services:
             active_prompt += (
                 "\n\n### Connected MCP Services (discovery directory)\n"
                 "These services are connected. Their tools are not loaded unless shown in the active tool list. "
@@ -1109,13 +1139,26 @@ class ReActAgent:
 
         messages: List[BaseMessage] = [SystemMessage(content=active_prompt)]
 
-        if chat_history:
-            for item in chat_history:
+        if chat_history and not lightweight_turn:
+            # Retain recent context while preventing old transcripts from
+            # growing without bound on every subsequent model request.
+            history_items = chat_history[-12:]
+            remaining_history_chars = 12000
+            bounded_history = []
+            for item in reversed(history_items):
                 role = item.get("role", "user")
                 content = item.get("content", "")
+                if role not in {"user", "assistant"} or not isinstance(content, str):
+                    continue
+                if remaining_history_chars <= 0:
+                    break
+                content = content[-min(3500, remaining_history_chars):]
+                remaining_history_chars -= len(content)
+                bounded_history.append((role, content))
+            for role, content in reversed(bounded_history):
                 if role == "user":
                     messages.append(HumanMessage(content=content))
-                elif role == "assistant":
+                else:
                     messages.append(AIMessage(content=content))
 
         messages.append(HumanMessage(content=user_query))
@@ -1147,7 +1190,8 @@ class ReActAgent:
             },
         }
 
-        llm_with_tools = llm.bind_tools([*runtime_tools, *mcp_tool_defs])
+        request_tool_defs = [] if lightweight_turn else [*runtime_tools, *mcp_tool_defs]
+        llm_with_tools = llm.bind_tools(request_tool_defs)
 
         # 2. ReAct Streaming Loop
         final_answer_text = ""
@@ -1232,7 +1276,8 @@ class ReActAgent:
                             },
                         }
                         current_mcp_defs = [t["def"] for t in active_mcp_tools.values()]
-                        llm_with_tools = llm.bind_tools([*runtime_tools, *current_mcp_defs])
+                        request_tool_defs = [] if lightweight_turn else [*runtime_tools, *current_mcp_defs]
+                        llm_with_tools = llm.bind_tools(request_tool_defs)
                         gathered = None
                         retry_count = 0
                         continue
