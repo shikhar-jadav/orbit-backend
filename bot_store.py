@@ -109,6 +109,30 @@ class BotStore:
                 "updated_at": now, "preview": "", "message_count": 0,
                 "user_id": user_id, "bot_id": bot_id}
 
+    def list_bot_threads(
+        self, user_id: str, bot_id: str, *, limit: int = 50, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """List a user's sessions belonging to one bot, newest activity first."""
+        safe_limit = max(1, min(int(limit), 100))
+        safe_offset = max(0, int(offset))
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                """SELECT t.thread_id, t.title, t.created_at, t.updated_at, t.user_id,
+                          COALESCE((SELECT LEFT(m.content, 180) FROM messages m
+                                    WHERE m.thread_id = t.thread_id AND m.role = 'user'
+                                    ORDER BY m.id DESC LIMIT 1), '') AS preview,
+                          (SELECT COUNT(*) FROM messages m
+                           WHERE m.thread_id = t.thread_id) AS message_count,
+                          bt.bot_id
+                   FROM bot_threads bt
+                   JOIN threads t ON t.thread_id = bt.thread_id
+                   WHERE bt.user_id = %s AND bt.bot_id = %s
+                   ORDER BY t.updated_at DESC, t.created_at DESC
+                   LIMIT %s OFFSET %s""",
+                (user_id, bot_id, safe_limit + 1, safe_offset),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def get_latest_thread(self, user_id: str, bot_id: str) -> Optional[dict[str, Any]]:
         with self.database.connection() as connection:
             row = connection.execute(
