@@ -769,6 +769,29 @@ def delete_bot_endpoint(bot_id: str, current_user: Dict[str, Any] = Depends(requ
     return {"deleted": True, "bot_id": bot_id}
 
 
+@app.get("/api/bots/{bot_id}/threads")
+def list_bot_threads(
+    bot_id: str,
+    limit: int = 50,
+    offset: int = 0,
+    current_user: Dict[str, Any] = Depends(require_user),
+):
+    if bot_store is None or not bot_store.get_bot(str(current_user["user_id"]), bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found.")
+    safe_limit = max(1, min(int(limit), 100))
+    safe_offset = max(0, int(offset))
+    rows = bot_store.list_bot_threads(
+        str(current_user["user_id"]), bot_id, limit=safe_limit, offset=safe_offset
+    )
+    has_more = len(rows) > safe_limit
+    items = rows[:safe_limit]
+    return {
+        "items": items,
+        "has_more": has_more,
+        "next_offset": safe_offset + len(items),
+    }
+
+
 @app.get("/api/bots/{bot_id}/threads/latest")
 def get_latest_bot_thread(bot_id: str, current_user: Dict[str, Any] = Depends(require_user)):
     if bot_store is None or not bot_store.get_bot(str(current_user["user_id"]), bot_id):
