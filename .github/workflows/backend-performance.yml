@@ -61,6 +61,6 @@ jobs:
             test_proactive_api.py \
             test_rotation.py
 
-      - name: Run focused bot runtime regression
+      - name: Run focused bot capability regressions
         run: |
-          python -m pytest -q -rs test_server.py -k bot_thread_passes_isolated_identity_to_agent
+          python -m pytest -q -rs test_server.py -k "bot_thread_passes_isolated_identity_to_agent or bot_chat_stream_passes_capabilities_to_agent or BotCapabilityNormalization"
