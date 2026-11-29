@@ -7884,6 +7884,58 @@ async def get_bot_capabilities_catalog(current_user: Dict[str, Any] = Depends(re
         for tool in WORKSPACE_AGENT_TOOLS
         if getattr(tool, "name", "")
     ]
+
+    # Include user-created skills and custom MCPs without exposing connector secrets.
+    known_connector_ids = {
+        str(item.get("id") or "") for item in catalog.get("connectors", [])
+    }
+    try:
+        personal_connectors = await asyncio.to_thread(
+            chat_store.get_personal_connectors, str(current_user["user_id"])
+        )
+    except Exception:
+        personal_connectors = []
+    for connector in personal_connectors or []:
+        connector_id = str(connector.get("id") or "")
+        marketplace_id = str((connector.get("advanced") or {}).get("marketplace_id") or "")
+        if not connector_id or marketplace_id or connector_id in known_connector_ids:
+            continue
+        catalog["connectors"].append({
+            "id": connector_id,
+            "name": str(connector.get("name") or "Custom MCP"),
+            "category": "Custom MCP",
+            "description": str(connector.get("description") or connector.get("mcp_url") or "")[:240],
+            "type": "connector",
+            "is_connected": bool(connector.get("is_connected") and not connector.get("reconnect_required")),
+            "is_authenticated": bool(connector.get("is_connected") and not connector.get("reconnect_required")),
+            "status": "active" if connector.get("is_connected") and not connector.get("reconnect_required") else "needs_auth",
+            "tools": connector.get("tools") or [],
+            "personal_connector_id": connector_id,
+        })
+        known_connector_ids.add(connector_id)
+
+    try:
+        personal_skills = await asyncio.to_thread(
+            chat_store.get_personal_skills, str(current_user["user_id"])
+        )
+    except Exception:
+        personal_skills = []
+    known_skill_ids = {str(item.get("id") or "") for item in catalog.get("skills", [])}
+    for skill in personal_skills or []:
+        skill_id = str(skill.get("id") or "")
+        if not skill_id or skill_id in known_skill_ids:
+            continue
+        catalog["skills"].append({
+            "id": skill_id,
+            "name": str(skill.get("name") or "Personal skill"),
+            "category": "Personal",
+            "description": str(skill.get("description") or "")[:240],
+            "is_installed": bool(skill.get("is_enabled") and not skill.get("is_draft")),
+            "author": "You",
+            "type": "skill",
+            "has_readme": bool(skill.get("prompt")),
+        })
+        known_skill_ids.add(skill_id)
     return catalog
 
 
