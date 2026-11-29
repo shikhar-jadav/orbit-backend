@@ -682,7 +682,7 @@ def _normalize_bot_capabilities(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]
     tool_permissions = {
         str(key)[:240]: value
         for key, value in raw_permissions.items()
-        if isinstance(key, str) and value in {"allow", "approval", "block"}
+        if isinstance(key, str) and isinstance(value, str) and value in {"allow", "approval", "block"}
     } if isinstance(raw_permissions, dict) else {}
     return {
         "builtin_tools": builtin_tools,
