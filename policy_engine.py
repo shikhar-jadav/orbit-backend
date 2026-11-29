@@ -31,6 +31,7 @@ SAFE_READ_TOOLS = {
     "render_generative_ui",
     "render_visual",
     "manage_memory",
+    "tavily_search",
 }
 
 # Regex patterns for destructive or critical actions

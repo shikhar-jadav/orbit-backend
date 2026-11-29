@@ -834,6 +834,72 @@ async def create_event_routine(
         return f"Could not create event routine: {exc.detail}"
 
 
+@tool
+def tavily_search(
+    query: str,
+    search_depth: Literal["basic", "advanced"] = "basic",
+    max_results: int = 5,
+    topic: Literal["general", "news", "finance"] = "general",
+    include_answer: bool = True,
+) -> str:
+    """Search the web using Tavily for up-to-date information, news, and facts.
+    Args:
+        query: The search query string.
+        search_depth: 'basic' for fast results or 'advanced' for deeper snippets.
+        max_results: Maximum number of search results to return (1-10).
+        topic: Search topic ('general', 'news', or 'finance').
+        include_answer: Whether to include a concise synthesized answer.
+    """
+    import os
+    import httpx
+
+    cleaned_query = (query or "").strip()
+    if not cleaned_query:
+        return "Error: query must not be empty."
+
+    api_key = os.getenv("TAVILY_API_KEY", "").strip()
+    if not api_key:
+        return "Error: TAVILY_API_KEY is not configured in the environment."
+
+    clamped_max = max(1, min(int(max_results or 5), 10))
+    payload = {
+        "api_key": api_key,
+        "query": cleaned_query,
+        "search_depth": search_depth if search_depth in ("basic", "advanced") else "basic",
+        "max_results": clamped_max,
+        "topic": topic if topic in ("general", "news", "finance") else "general",
+        "include_answer": bool(include_answer),
+    }
+
+    try:
+        response = httpx.post("https://api.tavily.com/search", json=payload, timeout=20.0)
+        response.raise_for_status()
+        data = response.json()
+    except httpx.HTTPStatusError as exc:
+        return f"Tavily API error (HTTP {exc.response.status_code}): {exc.response.text[:300]}"
+    except Exception as exc:
+        return f"Tavily search failed: {exc}"
+
+    parts: List[str] = []
+    answer = str(data.get("answer") or "").strip()
+    if answer:
+        parts.append(f"Answer: {answer}")
+
+    results = data.get("results") or []
+    if results:
+        lines: List[str] = ["Results:"]
+        for idx, item in enumerate(results, start=1):
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "Untitled").strip()
+            url = str(item.get("url") or "").strip()
+            content = str(item.get("content") or "").strip()
+            lines.append(f"{idx}. {title}\n   URL: {url}\n   {content}")
+        parts.append("\n".join(lines))
+
+    return "\n\n".join(parts) if parts else "No results found."
+
+
 # Extended tools including A2UI and Generative UI (5 tools for test compatibility)
 ALL_AGENT_TOOLS = [
     render_a2ui_canvas,
@@ -848,6 +914,7 @@ WORKSPACE_TOOLS = [
     search_available_tools,
     manage_memory,
     manage_routine,
+    tavily_search,
 ]
 
 # Complete suite of active agent tools sent to the model:
