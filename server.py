@@ -655,11 +655,15 @@ async def create_thread(
 class BotCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=60)
     instructions: str = Field(..., min_length=1, max_length=12000)
+    description: str = Field(default="", max_length=240)
+    personality: str = Field(default="", max_length=4000)
 
 
 class BotUpdateRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=60)
     instructions: Optional[str] = Field(default=None, min_length=1, max_length=12000)
+    description: Optional[str] = Field(default=None, max_length=240)
+    personality: Optional[str] = Field(default=None, max_length=4000)
 
 
 @app.get("/api/bots")
@@ -674,9 +678,22 @@ def create_bot_endpoint(request: BotCreateRequest, current_user: Dict[str, Any] 
     if bot_store is None:
         raise HTTPException(status_code=503, detail="Bot storage is not ready.")
     try:
-        return bot_store.create_bot(str(current_user["user_id"]), request.name, request.instructions)
+        return bot_store.create_bot(
+            str(current_user["user_id"]), request.name, request.instructions,
+            description=request.description, personality=request.personality,
+        )
     except UniqueViolation:
         raise HTTPException(status_code=409, detail="A bot with this name already exists.")
+
+
+@app.get("/api/bots/{bot_id}")
+def get_bot_endpoint(bot_id: str, current_user: Dict[str, Any] = Depends(require_user)):
+    if bot_store is None:
+        raise HTTPException(status_code=503, detail="Bot storage is not ready.")
+    bot = bot_store.get_bot(str(current_user["user_id"]), bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found.")
+    return bot
 
 
 @app.patch("/api/bots/{bot_id}")
@@ -685,7 +702,9 @@ def update_bot_endpoint(bot_id: str, request: BotUpdateRequest, current_user: Di
         raise HTTPException(status_code=503, detail="Bot storage is not ready.")
     try:
         updated = bot_store.update_bot(
-            str(current_user["user_id"]), bot_id, name=request.name, instructions=request.instructions
+            str(current_user["user_id"]), bot_id, name=request.name,
+            instructions=request.instructions, description=request.description,
+            personality=request.personality,
         )
     except UniqueViolation:
         raise HTTPException(status_code=409, detail="A bot with this name already exists.")
@@ -5565,6 +5584,17 @@ async def agui_endpoint(
     if existing_any is None:
         chat_store.create_thread(thread_id=thread_id, user_id=user_id)
     thread = chat_store.get_thread(thread_id, user_id=user_id)
+    bot_config = (
+        bot_store.get_bot_for_thread(str(user_id), str(thread_id))
+        if bot_store is not None else None
+    )
+    active_user_id_var.set(user_id)
+    active_memory_store_var.set(memory_store)
+    active_proactive_store_var.set(proactive_store)
+    active_bot_id_var.set(str(bot_config["id"]) if bot_config else None)
+    active_thread_id_var.set(
+        f"bot_{bot_config['id']}" if bot_config else str(thread_id)
+    )
 
     history = agent.get_thread_history(thread_id)
     if not history:
@@ -6750,6 +6780,8 @@ async def regenerate_chat_endpoint(
                 chat_store=chat_store,
                 active_interrupts=ACTIVE_CHAT_INTERRUPTS,
                 active_interrupt_owners=ACTIVE_CHAT_INTERRUPT_OWNERS,
+                bot_id=str(bot_config["id"]) if bot_config else None,
+                bot_instructions=str(bot_config["instructions"]) if bot_config else None,
             ):
                 event_type = event.get("type")
                 data = event.get("data", {})

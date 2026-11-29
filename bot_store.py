@@ -13,22 +13,29 @@ class BotStore:
     def __init__(self, database: PostgresDatabase):
         self.database = database
 
-    def create_bot(self, user_id: str, name: str, instructions: str) -> dict[str, Any]:
+    @staticmethod
+    def _profile(row: Any) -> Optional[dict[str, Any]]:
+        return dict(row) if row else None
+
+    def create_bot(self, user_id: str, name: str, instructions: str, *,
+                   description: str = "", personality: str = "") -> dict[str, Any]:
         bot_id = f"bot_{uuid4().hex}"
         now = datetime.now(timezone.utc)
         with self.database.connection() as connection:
             row = connection.execute(
-                """INSERT INTO bots (id, user_id, name, instructions, created_at, updated_at)
-                   VALUES (%s, %s, %s, %s, %s, %s)
-                   RETURNING id, user_id, name, instructions, created_at, updated_at""",
-                (bot_id, user_id, name.strip(), instructions.strip(), now, now),
+                """INSERT INTO bots
+                       (id, user_id, name, instructions, description, personality, created_at, updated_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                   RETURNING id, user_id, name, instructions, description, personality, created_at, updated_at""",
+                (bot_id, user_id, name.strip(), instructions.strip(),
+                 description.strip(), personality.strip(), now, now),
             ).fetchone()
         return dict(row)
 
     def list_bots(self, user_id: str) -> list[dict[str, Any]]:
         with self.database.connection() as connection:
             rows = connection.execute(
-                """SELECT id, user_id, name, instructions, created_at, updated_at
+                """SELECT id, user_id, name, instructions, description, personality, created_at, updated_at
                    FROM bots WHERE user_id = %s ORDER BY created_at ASC""",
                 (user_id,),
             ).fetchall()
@@ -37,27 +44,34 @@ class BotStore:
     def get_bot(self, user_id: str, bot_id: str) -> Optional[dict[str, Any]]:
         with self.database.connection() as connection:
             row = connection.execute(
-                """SELECT id, user_id, name, instructions, created_at, updated_at
+                """SELECT id, user_id, name, instructions, description, personality, created_at, updated_at
                    FROM bots WHERE user_id = %s AND id = %s""",
                 (user_id, bot_id),
             ).fetchone()
-        return dict(row) if row else None
+        return self._profile(row)
 
     def update_bot(self, user_id: str, bot_id: str, *, name: Optional[str] = None,
-                   instructions: Optional[str] = None) -> Optional[dict[str, Any]]:
-        if name is None and instructions is None:
+                   instructions: Optional[str] = None, description: Optional[str] = None,
+                   personality: Optional[str] = None) -> Optional[dict[str, Any]]:
+        if all(value is None for value in (name, instructions, description, personality)):
             return self.get_bot(user_id, bot_id)
         with self.database.connection() as connection:
             row = connection.execute(
-                """UPDATE bots SET name = COALESCE(%s, name),
-                       instructions = COALESCE(%s, instructions), updated_at = NOW()
+                """UPDATE bots
+                   SET name = COALESCE(%s, name),
+                       instructions = COALESCE(%s, instructions),
+                       description = COALESCE(%s, description),
+                       personality = COALESCE(%s, personality),
+                       updated_at = NOW()
                    WHERE user_id = %s AND id = %s
-                   RETURNING id, user_id, name, instructions, created_at, updated_at""",
+                   RETURNING id, user_id, name, instructions, description, personality, created_at, updated_at""",
                 (name.strip() if name is not None else None,
                  instructions.strip() if instructions is not None else None,
+                 description.strip() if description is not None else None,
+                 personality.strip() if personality is not None else None,
                  user_id, bot_id),
             ).fetchone()
-        return dict(row) if row else None
+        return self._profile(row)
 
     def delete_bot(self, user_id: str, bot_id: str) -> bool:
         with self.database.connection() as connection:
@@ -110,9 +124,10 @@ class BotStore:
     def get_bot_for_thread(self, user_id: str, thread_id: str) -> Optional[dict[str, Any]]:
         with self.database.connection() as connection:
             row = connection.execute(
-                """SELECT b.id, b.user_id, b.name, b.instructions, b.created_at, b.updated_at
+                """SELECT b.id, b.user_id, b.name, b.instructions, b.description, b.personality,
+                          b.created_at, b.updated_at
                    FROM bot_threads bt JOIN bots b ON b.id = bt.bot_id
                    WHERE bt.user_id = %s AND bt.thread_id = %s""",
                 (user_id, thread_id),
             ).fetchone()
-        return dict(row) if row else None
+        return self._profile(row)
