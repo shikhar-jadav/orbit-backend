@@ -652,11 +652,50 @@ async def create_thread(
     return chat_store.create_thread(title=title, user_id=current_user["user_id"])
 
 
+def _normalize_bot_capabilities(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    source = raw if isinstance(raw, dict) else {}
+    valid_builtin_names = {
+        str(getattr(tool, "name", ""))
+        for tool in WORKSPACE_AGENT_TOOLS
+        if getattr(tool, "name", "")
+    }
+    requested_builtins = source.get("builtin_tools")
+    builtin_tools = (
+        [name for name in requested_builtins if isinstance(name, str) and name in valid_builtin_names]
+        if isinstance(requested_builtins, list)
+        else sorted(valid_builtin_names)
+    )
+    for required_name in ("manage_memory", "search_available_tools"):
+        if required_name in valid_builtin_names and required_name not in builtin_tools:
+            builtin_tools.append(required_name)
+    connector_ids = sorted({
+        value.strip() for value in (source.get("connector_ids") or [])
+        if isinstance(value, str) and value.strip()
+    })[:100]
+    skill_ids = sorted({
+        value.strip() for value in (source.get("skill_ids") or [])
+        if isinstance(value, str) and value.strip()
+    })[:100]
+    raw_permissions = source.get("tool_permissions") or {}
+    tool_permissions = {
+        str(key)[:240]: value
+        for key, value in raw_permissions.items()
+        if isinstance(key, str) and value in {"allow", "approval", "block"}
+    } if isinstance(raw_permissions, dict) else {}
+    return {
+        "builtin_tools": builtin_tools,
+        "connector_ids": connector_ids,
+        "skill_ids": skill_ids,
+        "tool_permissions": tool_permissions,
+    }
+
+
 class BotCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=60)
     instructions: str = Field(..., min_length=1, max_length=12000)
     description: str = Field(default="", max_length=240)
     personality: str = Field(default="", max_length=4000)
+    capabilities: Dict[str, Any] = Field(default_factory=dict)
 
 
 class BotUpdateRequest(BaseModel):
@@ -664,6 +703,7 @@ class BotUpdateRequest(BaseModel):
     instructions: Optional[str] = Field(default=None, min_length=1, max_length=12000)
     description: Optional[str] = Field(default=None, max_length=240)
     personality: Optional[str] = Field(default=None, max_length=4000)
+    capabilities: Optional[Dict[str, Any]] = None
 
 
 @app.get("/api/bots")
@@ -681,6 +721,7 @@ def create_bot_endpoint(request: BotCreateRequest, current_user: Dict[str, Any] 
         return bot_store.create_bot(
             str(current_user["user_id"]), request.name, request.instructions,
             description=request.description, personality=request.personality,
+            capabilities=_normalize_bot_capabilities(request.capabilities),
         )
     except UniqueViolation:
         raise HTTPException(status_code=409, detail="A bot with this name already exists.")
@@ -705,6 +746,10 @@ def update_bot_endpoint(bot_id: str, request: BotUpdateRequest, current_user: Di
             str(current_user["user_id"]), bot_id, name=request.name,
             instructions=request.instructions, description=request.description,
             personality=request.personality,
+            capabilities=(
+                _normalize_bot_capabilities(request.capabilities)
+                if request.capabilities is not None else None
+            ),
         )
     except UniqueViolation:
         raise HTTPException(status_code=409, detail="A bot with this name already exists.")
@@ -5642,6 +5687,7 @@ async def agui_endpoint(
                 bot_id=str(bot_config["id"]) if bot_config else None,
                 bot_instructions=str(bot_config["instructions"]) if bot_config else None,
                 bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
+                bot_capabilities=bot_config.get("capabilities") or {} if bot_config else None,
             ):
                 event_type = event.get("type")
                 data = event.get("data", {})
@@ -6786,6 +6832,7 @@ async def regenerate_chat_endpoint(
                 bot_id=str(bot_config["id"]) if bot_config else None,
                 bot_instructions=str(bot_config["instructions"]) if bot_config else None,
                 bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
+                bot_capabilities=bot_config.get("capabilities") or {} if bot_config else None,
             ):
                 event_type = event.get("type")
                 data = event.get("data", {})
@@ -7823,6 +7870,22 @@ async def get_marketplace_catalog(current_user: Dict[str, Any] = Depends(require
             "active_connectors": active_connectors_count,
         },
     }
+
+
+@app.get("/api/bots/capabilities/catalog")
+async def get_bot_capabilities_catalog(current_user: Dict[str, Any] = Depends(require_user)):
+    catalog = await get_marketplace_catalog(current_user)
+    catalog["builtin_tools"] = [
+        {
+            "id": str(getattr(tool, "name", "")),
+            "name": str(getattr(tool, "name", "")).replace("_", " ").title(),
+            "description": str(getattr(tool, "description", "") or "")[:240],
+        }
+        for tool in WORKSPACE_AGENT_TOOLS
+        if getattr(tool, "name", "")
+    ]
+    return catalog
+
 
 @app.get("/marketplace/skills/{skill_id}/readme")
 @app.get("/api/marketplace/skills/{skill_id}/readme")
