@@ -6370,7 +6370,7 @@ async def chat_endpoint(
         if request.provider_index is not None
         else settings["provider_index"]
     )
-    if request.thread_id:
+    if request.thread_id and not bot_config:
         active_thread_id_var.set(request.thread_id)
 
     response_chunks: List[str] = []
