@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import secrets
+import json
 from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import uuid4
@@ -18,24 +19,24 @@ class BotStore:
         return dict(row) if row else None
 
     def create_bot(self, user_id: str, name: str, instructions: str, *,
-                   description: str = "", personality: str = "") -> dict[str, Any]:
+                   description: str = "", personality: str = "", capabilities: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         bot_id = f"bot_{uuid4().hex}"
         now = datetime.now(timezone.utc)
         with self.database.connection() as connection:
             row = connection.execute(
                 """INSERT INTO bots
-                       (id, user_id, name, instructions, description, personality, created_at, updated_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                   RETURNING id, user_id, name, instructions, description, personality, created_at, updated_at""",
+                       (id, user_id, name, instructions, description, personality, capabilities, created_at, updated_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                   RETURNING id, user_id, name, instructions, description, personality, capabilities, created_at, updated_at""",
                 (bot_id, user_id, name.strip(), instructions.strip(),
-                 description.strip(), personality.strip(), now, now),
+                 description.strip(), personality.strip(), json.dumps(capabilities or {}), now, now),
             ).fetchone()
         return dict(row)
 
     def list_bots(self, user_id: str) -> list[dict[str, Any]]:
         with self.database.connection() as connection:
             rows = connection.execute(
-                """SELECT id, user_id, name, instructions, description, personality, created_at, updated_at
+                """SELECT id, user_id, name, instructions, description, personality, capabilities, created_at, updated_at
                    FROM bots WHERE user_id = %s ORDER BY created_at ASC""",
                 (user_id,),
             ).fetchall()
@@ -44,7 +45,7 @@ class BotStore:
     def get_bot(self, user_id: str, bot_id: str) -> Optional[dict[str, Any]]:
         with self.database.connection() as connection:
             row = connection.execute(
-                """SELECT id, user_id, name, instructions, description, personality, created_at, updated_at
+                """SELECT id, user_id, name, instructions, description, personality, capabilities, created_at, updated_at
                    FROM bots WHERE user_id = %s AND id = %s""",
                 (user_id, bot_id),
             ).fetchone()
@@ -52,8 +53,9 @@ class BotStore:
 
     def update_bot(self, user_id: str, bot_id: str, *, name: Optional[str] = None,
                    instructions: Optional[str] = None, description: Optional[str] = None,
-                   personality: Optional[str] = None) -> Optional[dict[str, Any]]:
-        if all(value is None for value in (name, instructions, description, personality)):
+                   personality: Optional[str] = None,
+                   capabilities: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+        if all(value is None for value in (name, instructions, description, personality, capabilities)):
             return self.get_bot(user_id, bot_id)
         with self.database.connection() as connection:
             row = connection.execute(
@@ -62,6 +64,7 @@ class BotStore:
                        instructions = COALESCE(%s, instructions),
                        description = COALESCE(%s, description),
                        personality = COALESCE(%s, personality),
+                       capabilities = COALESCE(%s::jsonb, capabilities),
                        updated_at = NOW()
                    WHERE user_id = %s AND id = %s
                    RETURNING id, user_id, name, instructions, description, personality, created_at, updated_at""",
@@ -69,6 +72,7 @@ class BotStore:
                  instructions.strip() if instructions is not None else None,
                  description.strip() if description is not None else None,
                  personality.strip() if personality is not None else None,
+                 json.dumps(capabilities) if capabilities is not None else None,
                  user_id, bot_id),
             ).fetchone()
         return self._profile(row)
