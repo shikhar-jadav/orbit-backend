@@ -1190,8 +1190,10 @@ class ReActAgent:
             },
         }
 
-        request_tool_defs = [] if lightweight_turn else [*runtime_tools, *mcp_tool_defs]
-        llm_with_tools = llm.bind_tools(request_tool_defs)
+        llm_with_tools = (
+            llm if lightweight_turn
+            else llm.bind_tools([*runtime_tools, *mcp_tool_defs])
+        )
 
         # 2. ReAct Streaming Loop
         final_answer_text = ""
@@ -1276,8 +1278,10 @@ class ReActAgent:
                             },
                         }
                         current_mcp_defs = [t["def"] for t in active_mcp_tools.values()]
-                        request_tool_defs = [] if lightweight_turn else [*runtime_tools, *current_mcp_defs]
-                        llm_with_tools = llm.bind_tools(request_tool_defs)
+                        llm_with_tools = (
+                            llm if lightweight_turn
+                            else llm.bind_tools([*runtime_tools, *current_mcp_defs])
+                        )
                         gathered = None
                         retry_count = 0
                         continue
