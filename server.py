@@ -6603,6 +6603,10 @@ async def chat_stream_endpoint(
                 chat_store=chat_store,
                 active_interrupts=ACTIVE_CHAT_INTERRUPTS,
                 active_interrupt_owners=ACTIVE_CHAT_INTERRUPT_OWNERS,
+                bot_id=str(bot_config["id"]) if bot_config else None,
+                bot_instructions=str(bot_config["instructions"]) if bot_config else None,
+                bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
+                bot_capabilities=bot_config.get("capabilities") or {} if bot_config else None,
             ):
                 event_type = event.get("type")
                 data = event.get("data", {})
