@@ -874,6 +874,9 @@ def get_thread(
     )
     if thread is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
+    if bot_store is not None and isinstance(thread.get("thread"), dict):
+        bot = bot_store.get_bot_for_thread(str(current_user["user_id"]), str(thread_id))
+        thread["thread"]["bot_id"] = str(bot["id"]) if bot else None
     return thread
 
 
