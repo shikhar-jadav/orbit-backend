@@ -167,6 +167,11 @@ class PostgresChatStore:
             if user_id is not None:
                 where_clauses.append("t.user_id = %s")
                 params.append(user_id)
+            reg_row = connection.execute("SELECT to_regclass('public.bot_threads') AS tbl").fetchone()
+            if reg_row and (reg_row["tbl"] if isinstance(reg_row, dict) else reg_row[0]):
+                where_clauses.append(
+                    "NOT EXISTS (SELECT 1 FROM bot_threads bt WHERE bt.thread_id = t.thread_id)"
+                )
             if not include_empty:
                 where_clauses.append(
                     """(
