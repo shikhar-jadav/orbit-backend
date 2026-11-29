@@ -657,7 +657,7 @@ def _normalize_bot_capabilities(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]
     valid_builtin_names = {
         str(getattr(tool, "name", ""))
         for tool in WORKSPACE_AGENT_TOOLS
-        if getattr(tool, "name", "")
+        if getattr(tool, "name", "") and getattr(tool, "name", "") != "manage_routine"
     }
     requested_builtins = source.get("builtin_tools")
     builtin_tools = (
@@ -7900,7 +7900,13 @@ async def get_bot_capabilities_catalog(current_user: Dict[str, Any] = Depends(re
             "description": str(getattr(tool, "description", "") or "")[:240],
         }
         for tool in WORKSPACE_AGENT_TOOLS
-        if getattr(tool, "name", "")
+        if getattr(tool, "name", "") and getattr(tool, "name", "") != "manage_routine"
+    ]
+
+    # Only MCP-backed connectors can be assigned as dynamic Bot tools.
+    catalog["connectors"] = [
+        connector for connector in catalog.get("connectors", [])
+        if connector.get("mcpUrl")
     ]
 
     # Include user-created skills and custom MCPs without exposing connector secrets.
