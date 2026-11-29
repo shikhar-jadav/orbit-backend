@@ -6807,6 +6807,17 @@ async def regenerate_chat_endpoint(
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
     user_id = current_user["user_id"]
     thread = _get_owned_thread_or_404(request.thread_id, current_user)
+    bot_config = (
+        bot_store.get_bot_for_thread(str(user_id), str(request.thread_id))
+        if bot_store is not None else None
+    )
+    active_user_id_var.set(user_id)
+    active_memory_store_var.set(memory_store)
+    active_proactive_store_var.set(proactive_store)
+    active_bot_id_var.set(str(bot_config["id"]) if bot_config else None)
+    active_thread_id_var.set(
+        f"bot_{bot_config['id']}" if bot_config else str(request.thread_id)
+    )
     try:
         turn_context = chat_store.get_turn_context(
             request.thread_id, request.user_message_id
@@ -6844,9 +6855,6 @@ async def regenerate_chat_endpoint(
         if request.provider_index is not None
         else settings["provider_index"]
     )
-    if request.thread_id:
-        active_thread_id_var.set(request.thread_id)
-
     async def event_generator():
         version: Optional[Dict[str, int]] = None
         collected_tools: list[dict[str, Any]] = []
