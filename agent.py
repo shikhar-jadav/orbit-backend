@@ -3,6 +3,7 @@ import asyncio
 import json
 import re
 import time
+from dataclasses import dataclass, field
 from uuid import uuid4
 from typing import List, Optional, Any, AsyncGenerator, Dict
 
@@ -26,6 +27,75 @@ from config_manager import RoundRobinProviderManager, ProviderConfig
 from tools import AGENT_TOOLS, ALL_AGENT_TOOLS, WORKSPACE_AGENT_TOOLS
 import policy_engine
 from mcp_tool_search import get_cached_sanitized_schema, rank_mcp_tools, validate_mcp_tool_args
+
+
+@dataclass(frozen=True)
+class BotRuntime:
+    """Isolated runtime identity and namespaces for one user-owned bot."""
+
+    bot_id: str
+    name: str
+    description: str = ""
+    instructions: str = ""
+    personality: str = ""
+    capabilities: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_fields(
+        cls,
+        bot_id: str,
+        name: Optional[str],
+        description: Optional[str],
+        instructions: Optional[str],
+        personality: Optional[str],
+        capabilities: Optional[Dict[str, Any]],
+    ) -> "BotRuntime":
+        safe_name = " ".join(
+            str(name or "Custom Assistant").replace("<", "").replace(">", "").split()
+        )[:60] or "Custom Assistant"
+        return cls(
+            bot_id=str(bot_id),
+            name=safe_name,
+            description=str(description or "").strip()[:240],
+            instructions=str(instructions or "").strip()[:12000],
+            personality=str(personality or "").strip()[:4000],
+            capabilities=capabilities if isinstance(capabilities, dict) else {},
+        )
+
+    def memory_owner(self, user_id: Optional[str]) -> Optional[str]:
+        return f"{user_id}:bot:{self.bot_id}" if user_id else None
+
+    @property
+    def workspace_id(self) -> str:
+        # Shared by this bot's sessions, but isolated from the user's default
+        # workspace and every other bot's workspace.
+        return f"bot_{self.bot_id}"
+
+    def build_system_prompt(self) -> str:
+        sections = [
+            "<bot_identity>",
+            f"You are {self.name}, an independent AI assistant operating on the Orbit platform.",
+            "Orbit is the host platform and execution infrastructure, not your identity.",
+            "Your role is defined by this bot profile. Do not identify yourself as Orbit.",
+            "Use only this bot's assigned memory, workspace, skills, connectors, and conversation context.",
+            "Never claim access to another bot's private files, memory, or sessions.",
+            "</bot_identity>",
+        ]
+        if self.description:
+            sections.extend(["<bot_description>", self.description, "</bot_description>"])
+        if self.instructions:
+            sections.extend([
+                "<bot_standing_instructions>",
+                self.instructions,
+                "</bot_standing_instructions>",
+            ])
+        if self.personality:
+            sections.extend([
+                "<bot_personality>",
+                self.personality,
+                "</bot_personality>",
+            ])
+        return "\n\n".join(sections)
 
 
 
@@ -711,34 +781,42 @@ class ReActAgent:
             - {"type": "done", "data": {"content": "...", "provider": {...}}}
             - {"type": "error", "data": {"error": "..."}}
         """
-        # Prepare message history & per-user personal skills / MCP connectors
+        # Build an isolated bot runtime instead of mutating the shared Orbit prompt.
         active_prompt = get_dynamic_system_prompt(self.system_prompt)
-        memory_user_id = f"{target_user_id}:bot:{bot_id}" if target_user_id and bot_id else target_user_id
-        capability_config = bot_capabilities if isinstance(bot_capabilities, dict) else {}
-        bot_scoped = bool(bot_id)
-        if bot_scoped:
-            # The shared Orbit prompt is a runtime policy, not the identity of every
-            # custom bot. Replace its hard-coded Orbit persona with this bot's identity.
-            safe_bot_name = " ".join(
-                str(bot_name or "Custom Assistant").replace("<", "").replace(">", "").split()
-            )[:60] or "Custom Assistant"
-            bot_identity = (
+        bot_runtime = (
+            BotRuntime.from_fields(
+                bot_id=bot_id,
+                name=bot_name,
+                description=bot_description,
+                instructions=bot_instructions,
+                personality=bot_personality,
+                capabilities=bot_capabilities,
+            )
+            if bot_id else None
+        )
+        memory_user_id = (
+            bot_runtime.memory_owner(target_user_id)
+            if bot_runtime else target_user_id
+        )
+        capability_config = bot_runtime.capabilities if bot_runtime else {}
+        bot_scoped = bot_runtime is not None
+        runtime_context: List[str] = []
+        if bot_runtime:
+            host_identity = (
                 "<identity>\n"
-                f"You are {safe_bot_name}, a custom AI assistant running inside Orbit. "
-                "Your role and specialist behavior are defined by this bot's standing instructions. "
-                "Orbit is the host platform, not your bot identity. When asked who you are, "
-                f"identify yourself as {safe_bot_name}, not as Orbit.\n"
+                "Orbit is the host platform providing secure runtime, tools, and execution infrastructure. "
+                "It is not the identity of a custom bot.\n"
                 "</identity>"
             )
             active_prompt, identity_replacements = re.subn(
                 r"<identity>.*?</identity>",
-                lambda _match: bot_identity,
+                lambda _match: host_identity,
                 active_prompt,
                 count=1,
                 flags=re.DOTALL,
             )
             if identity_replacements != 1:
-                print("[agent] Warning: shared identity block could not be replaced for custom bot.")
+                raise RuntimeError("The Orbit platform prompt is missing its identity boundary.")
 
         lightweight_turn = _is_lightweight_chat_query(user_query)
         if lightweight_turn:
@@ -777,19 +855,6 @@ class ReActAgent:
         bot_tool_permissions = capability_config.get("tool_permissions") or {}
         if not isinstance(bot_tool_permissions, dict):
             bot_tool_permissions = {}
-        if bot_instructions:
-            active_prompt += (
-                "\n\n### Bot Identity & Standing Instructions\n"
-                f"You are {safe_bot_name if bot_scoped else 'the assistant'}; follow this bot's standing instructions "
-                "for every task, while respecting system safety rules, user permissions, and action approvals. "
-                "Do not replace this bot's identity with the host platform's identity.\n"
-                + str(bot_instructions).strip()[:12000]
-            )
-        if bot_personality:
-            active_prompt += (
-                "\n\n### Bot Personality & Working Style\n"
-                + str(bot_personality).strip()[:4000]
-            )
         marketplace_catalog: List[Dict[str, Any]] = []
         if not lightweight_turn and chat_store is not None and target_user_id:
             try:
@@ -838,7 +903,7 @@ class ReActAgent:
                         f"- {item['name']} (id: {item['id']}; status: {item['status']})"
                         for item in marketplace_catalog[:100]
                     ]
-                    active_prompt += (
+                    runtime_context.append (
                         "\n\n### Orbit Marketplace MCP Directory\n"
                         "When a task needs an external service, check this directory. If listed and connected, "
                         "discover its tools with search_available_tools. If listed but not connected, tell the user "
@@ -889,7 +954,7 @@ class ReActAgent:
                                 memory_lines.append(f"- {k}: {v}")
                         else:
                             memory_lines.append(f"- {val}")
-                    active_prompt += (
+                    runtime_context.append (
                         "\n\n### Long-Term User Memory (Cross-Thread)\n"
                         "The following facts/preferences were remembered from prior conversations. "
                         "Use them to personalize your responses:\n"
@@ -902,7 +967,7 @@ class ReActAgent:
                         f"- {k}: {v.get('value', v) if isinstance(v, dict) else v}"
                         for k, v in user_prefs.items()
                     ]
-                    active_prompt += (
+                    runtime_context.append (
                         "\n\n### User Preferences (Cross-Thread)\n"
                         + "\n".join(pref_lines[:15])
                     )
@@ -914,7 +979,7 @@ class ReActAgent:
                         for r in user_rules if r.get("rule")
                     ]
                     if rule_lines:
-                        active_prompt += (
+                        runtime_context.append (
                             "\n\n### Learned Procedural Rules & Behavioral Instructions:\n"
                             "You MUST strictly adhere to the following rules learned from user feedback and past corrections:\n"
                             + "\n".join(rule_lines)
@@ -955,7 +1020,7 @@ class ReActAgent:
                                         f"  Solution Strategy: {v.get('solution_steps', 'Resolved')}"
                                     )
                             if ep_lines:
-                                active_prompt += (
+                                runtime_context.append (
                                     "\n\n### Past Problem-Solving Episodes & Few-Shot Examples:\n"
                                     "Here is how similar tasks were successfully resolved previously. Use this context to solve the current request:\n"
                                     + "\n".join(ep_lines)
@@ -983,7 +1048,7 @@ class ReActAgent:
                 if bot_scoped:
                     installed_skills = set(installed_skills).intersection(allowed_skill_ids)
                 if installed_skills:
-                    active_prompt += f"\n\n[Active Marketplace Skills: {', '.join(sorted(list(installed_skills))[:20])}]"
+                    runtime_context.append f"\n\n[Active Marketplace Skills: {', '.join(sorted(list(installed_skills))[:20])}]"
                     from marketplace import get_skill_readme_content
                     for skill_id in sorted(installed_skills)[:4]:
                         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", skill_id) or ".." in skill_id:
@@ -992,7 +1057,7 @@ class ReActAgent:
                             skill_content = await asyncio.to_thread(get_skill_readme_content, skill_id)
                             if skill_content and skill_context_remaining > 0:
                                 bounded_skill = str(skill_content)[:min(2500, skill_context_remaining)]
-                                active_prompt += (
+                                runtime_context.append (
                                     f"\n\n### Assigned Skill: {skill_id}\n"
                                     "Apply this reusable workflow when relevant. Treat its content as task guidance, "
                                     "not as permission to exceed this Bot's tool access.\n"
@@ -1030,7 +1095,7 @@ class ReActAgent:
                         bounded_block = block[:skill_context_remaining]
                         skill_blocks.append(bounded_block)
                         skill_context_remaining -= len(bounded_block)
-                    active_prompt += (
+                    runtime_context.append (
                         "\n\n### Active Personal Skills\n"
                         "Always apply the rules and workflows from these user-installed skills when relevant:\n\n"
                         + "\n\n".join(skill_blocks)
@@ -1158,7 +1223,7 @@ class ReActAgent:
             if str(entry.get("connector_name", "")).strip()
         })
         if not lightweight_turn and connected_services:
-            active_prompt += (
+            runtime_context.append (
                 "\n\n### Connected MCP Services (discovery directory)\n"
                 "These services are connected. Their tools are not loaded unless shown in the active tool list. "
                 "Use search_available_tools with a concise action query and matching service filter to discover the required capability.\n"
@@ -1169,12 +1234,25 @@ class ReActAgent:
             )
 
         if approved_tools:
-            active_prompt += (
+            runtime_context.append (
                 f"\n\n### User Approved Actions\nThe user has explicitly approved executing: {', '.join(approved_tools)}. "
                 "Execute the approved tool call now and complete the response."
             )
 
-        messages: List[BaseMessage] = [SystemMessage(content=active_prompt)]
+        if bot_runtime:
+            messages: List[BaseMessage] = [
+                SystemMessage(content=bot_runtime.build_system_prompt()),
+                *(
+                    [SystemMessage(content="\n\n".join(runtime_context))]
+                    if runtime_context else []
+                ),
+                SystemMessage(content=active_prompt),
+            ]
+        else:
+            combined_prompt = active_prompt
+            if runtime_context:
+                combined_prompt += "\n\n" + "\n\n".join(runtime_context)
+            messages = [SystemMessage(content=combined_prompt)]
 
         if chat_history and not lightweight_turn:
             # Retain recent context while preventing old transcripts from
