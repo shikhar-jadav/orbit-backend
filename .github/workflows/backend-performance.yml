@@ -1,6 +1,8 @@
 name: Backend performance checks
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -46,7 +48,7 @@ jobs:
       - name: Compile changed backend modules
         run: |
           python -m py_compile \
-            server.py agent.py memory_store.py mcp_client.py \
+            server.py agent.py bot_store.py test_server.py memory_store.py mcp_client.py \
             qdrant_vector.py chat_store.py credential_vault.py \
             policy_engine.py proactive_engine.py proactive_integrations.py
 
@@ -54,6 +56,7 @@ jobs:
         run: |
           python -m pytest -q -rs \
             test_backend_performance.py \
+            test_server.py \
             test_security_hardening.py \
             test_proactive_integrations.py \
             test_proactive_api.py \
