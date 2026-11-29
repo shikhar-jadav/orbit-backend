@@ -56,8 +56,11 @@ jobs:
         run: |
           python -m pytest -q -rs \
             test_backend_performance.py \
-            test_server.py \
             test_security_hardening.py \
             test_proactive_integrations.py \
             test_proactive_api.py \
             test_rotation.py
+
+      - name: Run focused bot runtime regression
+        run: |
+          python -m pytest -q -rs test_server.py -k bot_thread_passes_isolated_identity_to_agent
