@@ -317,7 +317,7 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
 class TestBotCapabilityNormalization(unittest.TestCase):
     def test_bot_capabilities_are_allowlisted_and_core_runtime_tools_remain_available(self):
         normalized = server._normalize_bot_capabilities({
-            "builtin_tools": ["workspace_files", "not_a_real_tool"],
+            "builtin_tools": ["workspace_files", "manage_routine", "not_a_real_tool"],
             "connector_ids": ["github", " github", "", "github"],
             "skill_ids": ["code-review"],
             "tool_permissions": {
@@ -327,6 +327,7 @@ class TestBotCapabilityNormalization(unittest.TestCase):
         })
         self.assertIn("workspace_files", normalized["builtin_tools"])
         self.assertNotIn("not_a_real_tool", normalized["builtin_tools"])
+        self.assertNotIn("manage_routine", normalized["builtin_tools"])
         self.assertIn("manage_memory", normalized["builtin_tools"])
         self.assertIn("search_available_tools", normalized["builtin_tools"])
         self.assertEqual(normalized["connector_ids"], ["github"])
