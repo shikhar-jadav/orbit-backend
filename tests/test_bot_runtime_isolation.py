@@ -121,17 +121,25 @@ def test_bot_identity_and_separated_system_messages():
         chat_history=[],
         user_query="Research AI safety",
     )
-    # 5 SystemMessages: Platform -> Identity -> Instructions -> Personality -> Context, then HumanMessage
+    # Single leading SystemMessage (compatible with Mistral/vLLM) with ordered logical sections
     sys_msgs = [m for m in res_msgs if isinstance(m, SystemMessage)]
-    assert len(sys_msgs) == 5
-    assert "Orbit is the host platform" in sys_msgs[0].content
-    assert "You are Researcher" in sys_msgs[1].content
-    assert "Investigates public sources" in sys_msgs[1].content
-    assert "Never identify yourself as Orbit" in sys_msgs[1].content
-    assert "Always cite sources" in sys_msgs[2].content
-    assert "Analytical, thorough" in sys_msgs[3].content
-    assert "bot_bot-res" in sys_msgs[4].content
-    assert "Coding Assistant" not in "\n".join(m.content for m in sys_msgs)
+    assert len(sys_msgs) == 1
+    assert isinstance(res_msgs[0], SystemMessage)
+    sys_content = sys_msgs[0].content
+    p_idx = sys_content.index("<orbit_platform_policies>")
+    i_idx = sys_content.index("<bot_identity>")
+    inst_idx = sys_content.index("<bot_standing_instructions>")
+    pers_idx = sys_content.index("<bot_personality>")
+    ctx_idx = sys_content.index("<bot_context>")
+    assert p_idx < i_idx < inst_idx < pers_idx < ctx_idx
+    assert "Orbit is the host platform" in sys_content
+    assert "You are Researcher" in sys_content
+    assert "Investigates public sources" in sys_content
+    assert "Never identify yourself as Orbit" in sys_content
+    assert "Always cite sources" in sys_content
+    assert "Analytical, thorough" in sys_content
+    assert "bot_bot-res" in sys_content
+    assert "Coding Assistant" not in sys_content
 
     code_msgs = br.assemble_agent_messages(
         platform_context=platform,

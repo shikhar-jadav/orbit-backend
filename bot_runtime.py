@@ -444,30 +444,26 @@ def assemble_agent_messages(
     user_query: Any,
     lightweight_turn: bool = False,
 ) -> List[BaseMessage]:
-    """Assemble separated SystemMessages (Platform -> Identity -> Instructions -> Personality -> Context) + history."""
+    """Assemble logically separated system sections into a single leading SystemMessage for provider compatibility."""
     clean_context = [block.strip() for block in runtime_context if block and block.strip()]
     if bot_runtime is not None:
-        messages: List[BaseMessage] = [
-            # System Message 1: Orbit Platform Policies (highest precedence)
-            SystemMessage(content=platform_context),
-            # System Message 2: Bot Identity
-            SystemMessage(content=build_bot_identity_message(bot_runtime)),
+        # Many providers (e.g. Mistral / vLLM Jinja templates) reject multiple SystemMessages.
+        # Keep strict logical separation in a single leading SystemMessage ordered by precedence.
+        system_sections: List[str] = [
+            f"<orbit_platform_policies>\n{platform_context}\n</orbit_platform_policies>",
+            build_bot_identity_message(bot_runtime),
         ]
-        # System Message 3: Bot Instructions
         instructions_msg = build_bot_instructions_message(bot_runtime)
         if instructions_msg:
-            messages.append(SystemMessage(content=instructions_msg))
-        # System Message 4: Bot Personality
+            system_sections.append(instructions_msg)
         personality_msg = build_bot_personality_message(bot_runtime)
         if personality_msg:
-            messages.append(SystemMessage(content=personality_msg))
-        # System Message 5: Bot Context (memory, workspace, skills, connectors, approvals)
+            system_sections.append(personality_msg)
         if clean_context:
-            messages.append(
-                SystemMessage(
-                    content="<bot_context>\n" + "\n\n".join(clean_context) + "\n</bot_context>"
-                )
+            system_sections.append(
+                "<bot_context>\n" + "\n\n".join(clean_context) + "\n</bot_context>"
             )
+        messages: List[BaseMessage] = [SystemMessage(content="\n\n".join(system_sections))]
     else:
         combined_prompt = platform_context
         if clean_context:
