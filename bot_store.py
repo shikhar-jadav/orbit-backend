@@ -67,7 +67,7 @@ class BotStore:
                        capabilities = COALESCE(%s::jsonb, capabilities),
                        updated_at = NOW()
                    WHERE user_id = %s AND id = %s
-                   RETURNING id, user_id, name, instructions, description, personality, created_at, updated_at""",
+                   RETURNING id, user_id, name, instructions, description, personality, capabilities, created_at, updated_at""",
                 (name.strip() if name is not None else None,
                  instructions.strip() if instructions is not None else None,
                  description.strip() if description is not None else None,
@@ -129,7 +129,7 @@ class BotStore:
         with self.database.connection() as connection:
             row = connection.execute(
                 """SELECT b.id, b.user_id, b.name, b.instructions, b.description, b.personality,
-                          b.created_at, b.updated_at
+                          b.capabilities, b.created_at, b.updated_at
                    FROM bot_threads bt JOIN bots b ON b.id = bt.bot_id
                    WHERE bt.user_id = %s AND bt.thread_id = %s""",
                 (user_id, thread_id),
