@@ -237,6 +237,35 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
         self.assertIn("RUN_FINISHED", [event["type"] for event in events])
         self.assertIn("CUSTOM", [event["type"] for event in events])
 
+    async def test_bot_chat_stream_passes_capabilities_to_agent(self):
+        capabilities = {
+            "builtin_tools": ["workspace_files"],
+            "connector_ids": ["github"],
+            "skill_ids": ["code-review"],
+            "tool_permissions": {"github:create_issue": "approval"},
+        }
+        bot = server.bot_store.create_bot(
+            str(self.test_user["user_id"]), "Stream Bot",
+            "Work only with approved tools.",
+            capabilities=capabilities,
+        )
+        bot_thread = server.bot_store.create_bot_thread(
+            str(self.test_user["user_id"]), bot["id"]
+        )
+        response = await server.chat_stream_endpoint(
+            server.ChatRequest(
+                thread_id=bot_thread["thread_id"],
+                message="Review the repository",
+            ),
+            current_user=self.test_user,
+        )
+        async for _chunk in response.body_iterator:
+            pass
+
+        self.assertEqual(server.agent.last_run_kwargs["bot_id"], bot["id"])
+        self.assertEqual(server.agent.last_run_kwargs["bot_capabilities"], capabilities)
+        self.assertEqual(server.agent.last_thread_context, f"bot_{bot['id']}")
+
     async def test_bot_thread_passes_isolated_identity_to_agent(self):
         bot = server.bot_store.create_bot(
             str(self.test_user["user_id"]), "Research Bot",
