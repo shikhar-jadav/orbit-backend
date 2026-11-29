@@ -700,6 +700,10 @@ class ReActAgent:
         )
         # Memory and service discovery are runtime primitives, not optional task capabilities.
         allowed_builtin_names.update({"manage_memory", "search_available_tools"})
+        if bot_scoped:
+            # Routine workers currently execute as account-level jobs. Do not let a Bot
+            # create a routine that could later run outside this Bot's capability boundary.
+            allowed_builtin_names.discard("manage_routine")
         runtime_tools = [tool for tool in self.tools if getattr(tool, "name", "") in allowed_builtin_names]
         runtime_tools_by_name = {tool.name: tool for tool in runtime_tools}
         allowed_connector_ids = {
