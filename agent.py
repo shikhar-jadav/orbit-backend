@@ -688,6 +688,7 @@ class ReActAgent:
         active_interrupt_owners: Optional[Dict[str, str]] = None,
         force_approval: bool = False,
         bot_id: Optional[str] = None,
+        bot_name: Optional[str] = None,
         bot_instructions: Optional[str] = None,
         bot_personality: Optional[str] = None,
         bot_capabilities: Optional[Dict[str, Any]] = None,
@@ -709,6 +710,30 @@ class ReActAgent:
         memory_user_id = f"{target_user_id}:bot:{bot_id}" if target_user_id and bot_id else target_user_id
         capability_config = bot_capabilities if isinstance(bot_capabilities, dict) else {}
         bot_scoped = bool(bot_id)
+        if bot_scoped:
+            # The shared Orbit prompt is a runtime policy, not the identity of every
+            # custom bot. Replace its hard-coded Orbit persona with this bot's identity.
+            safe_bot_name = " ".join(
+                str(bot_name or "Custom Assistant").replace("<", "").replace(">", "").split()
+            )[:60] or "Custom Assistant"
+            bot_identity = (
+                "<identity>\n"
+                f"You are {safe_bot_name}, a custom AI assistant running inside Orbit. "
+                "Your role and specialist behavior are defined by this bot's standing instructions. "
+                "Orbit is the host platform, not your bot identity. When asked who you are, "
+                f"identify yourself as {safe_bot_name}, not as Orbit.\n"
+                "</identity>"
+            )
+            active_prompt, identity_replacements = re.subn(
+                r"<identity>.*?</identity>",
+                lambda _match: bot_identity,
+                active_prompt,
+                count=1,
+                flags=re.DOTALL,
+            )
+            if identity_replacements != 1:
+                print("[agent] Warning: shared identity block could not be replaced for custom bot.")
+
         lightweight_turn = _is_lightweight_chat_query(user_query)
         if lightweight_turn:
             print(
@@ -744,8 +769,9 @@ class ReActAgent:
         if bot_instructions:
             active_prompt += (
                 "\n\n### Bot Identity & Standing Instructions\n"
-                "You are the user's named Orbit bot. Follow these standing instructions for every task, "
-                "while respecting system safety rules, user permissions, and action approvals:\n"
+                f"You are {safe_bot_name if bot_scoped else 'the assistant'}; follow this bot's standing instructions "
+                "for every task, while respecting system safety rules, user permissions, and action approvals. "
+                "Do not replace this bot's identity with the host platform's identity.\n"
                 + str(bot_instructions).strip()[:12000]
             )
         if bot_personality:
