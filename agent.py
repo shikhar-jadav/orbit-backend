@@ -997,13 +997,21 @@ class ReActAgent:
                             (bot_tool_permissions.get(key) for key in permission_keys if key and bot_tool_permissions.get(key) in {"allow", "approval", "block"}),
                             None,
                         )
-                        perm = (
-                            bot_override
-                            or perms.get(raw_name)
+                        account_perm = (
+                            perms.get(raw_name)
                             or perms.get(raw_name.lower())
                             or perms.get(raw_name.replace("-", "_"))
                             or perms.get(raw_name.replace("_", "-"))
                         )
+                        # Bot policies may narrow account access, never widen it.
+                        if account_perm == "block" or bot_override == "block":
+                            perm = "block"
+                        elif account_perm == "approval" or bot_override == "approval":
+                            perm = "approval"
+                        elif account_perm == "allow" or bot_override == "allow":
+                            perm = "allow"
+                        else:
+                            perm = None
                         if perm is None:
                             inferred_risk, _, _ = policy_engine.classify_action_risk(raw_name, {})
                             perm = "allow" if is_read_only and inferred_risk == "low" else "approval"
