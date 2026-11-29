@@ -668,14 +668,16 @@ def _normalize_bot_capabilities(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]
     for required_name in ("manage_memory", "search_available_tools"):
         if required_name in valid_builtin_names and required_name not in builtin_tools:
             builtin_tools.append(required_name)
+    raw_connector_ids = source.get("connector_ids")
+    raw_skill_ids = source.get("skill_ids")
     connector_ids = sorted({
-        value.strip() for value in (source.get("connector_ids") or [])
+        value.strip() for value in raw_connector_ids
         if isinstance(value, str) and value.strip()
-    })[:100]
+    })[:100] if isinstance(raw_connector_ids, list) else []
     skill_ids = sorted({
-        value.strip() for value in (source.get("skill_ids") or [])
+        value.strip() for value in raw_skill_ids
         if isinstance(value, str) and value.strip()
-    })[:100]
+    })[:100] if isinstance(raw_skill_ids, list) else []
     raw_permissions = source.get("tool_permissions") or {}
     tool_permissions = {
         str(key)[:240]: value
@@ -7910,6 +7912,7 @@ async def get_bot_capabilities_catalog(current_user: Dict[str, Any] = Depends(re
             "is_authenticated": bool(connector.get("is_connected") and not connector.get("reconnect_required")),
             "status": "active" if connector.get("is_connected") and not connector.get("reconnect_required") else "needs_auth",
             "tools": connector.get("tools") or [],
+            "tool_permissions": connector.get("tool_permissions") or {},
             "personal_connector_id": connector_id,
         })
         known_connector_ids.add(connector_id)
