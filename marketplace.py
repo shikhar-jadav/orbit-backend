@@ -10,7 +10,7 @@ SKILLS_DIR = BASE_DIR / ".agents" / "skills"
 SKILLS_LOCK_PATH = BASE_DIR / "skills-lock.json"
 
 # ------------------------------------------------------------------------------
-# Connectors Catalog
+# Connectors Catalog (Empty - Clean Marketplace)
 # ------------------------------------------------------------------------------
 AVAILABLE_CONNECTORS: List[Dict[str, Any]] = []
 

@@ -17,25 +17,7 @@ import oauth_providers  # noqa: E402
 
 def test_loads_all_marketplace_entries():
     manifests = connector_registry.load_marketplace_manifests()
-    assert len(manifests) == 1210
-    ids = [m.id for m in manifests]
-    assert len(ids) == len(set(ids)), "Duplicate connector IDs found"
-    removed_ids = {
-        "microsoft-365",
-        "pubmed",
-        "clinical-trials",
-        "biorxiv",
-        "claude-academy",
-        "economic-index",
-        "npi-registry",
-        "icd-10-codes",
-        "cms-coverage",
-        "military-and-veteran-family-assistant",
-        "pdf-viewer",
-        "threejs-3d-viewer",
-        "play-sheet-music",
-    }
-    assert not (set(ids) & removed_ids)
+    assert len(manifests) == 0
 
 
 def test_claude_and_example_endpoints_marked_unsupported():
@@ -66,10 +48,14 @@ def test_google_connectors_require_setup_when_env_missing(monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
 
-    manifests = connector_registry.load_marketplace_manifests()
-    by_id = {m.id: m for m in manifests}
-    assert by_id["google-drive"].verification_status == connector_registry.STATUS_SETUP_REQUIRED
-    assert by_id["google-drive"].setup_instructions
+    m = connector_registry.classify_marketplace_entry({
+        "id": "google-drive",
+        "name": "Google Drive",
+        "description": "Search, read, and upload files",
+        "mcpUrl": "https://drivemcp.googleapis.com/mcp/v1",
+    })
+    assert m.verification_status == connector_registry.STATUS_SETUP_REQUIRED
+    assert m.setup_instructions
 
 
 def test_google_connectors_become_auth_required_when_env_configured(monkeypatch):

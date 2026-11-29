@@ -16,6 +16,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+import marketplace  # noqa: E402
 import mcp_client  # noqa: E402
 import mcp_tool_search  # noqa: E402
 import server  # noqa: E402
@@ -148,13 +149,32 @@ def test_marketplace_e2e_lifecycle_and_user_isolation(monkeypatch):
     try:
         client = TestClient(server.app)
 
-        # 1. Catalogue lists connectors with verification_status
+        # 1. Catalogue is empty by default (no MCPs in marketplace)
         res_cat = client.get("/api/marketplace")
         assert res_cat.status_code == 200
         cat_data = res_cat.json()
-        assert cat_data["stats"]["total_connectors"] >= 950
-        by_id = {c["id"]: c for c in cat_data["connectors"]}
-        assert "microsoft-365" not in by_id
+        assert cat_data["stats"]["total_connectors"] == 0
+        assert cat_data["connectors"] == []
+
+        # Register a temporary connector to test the OAuth/toggle lifecycle
+        marketplace.register_connector({
+            "id": "notion",
+            "name": "Notion",
+            "category": "Productivity",
+            "description": "Connect Notion workspace",
+            "icon": "plug",
+            "authType": "OAuth 2.0",
+            "oauthProvider": "notion",
+            "mcpUrl": "https://mcp.notion.com/mcp",
+            "transport": "streamable_http",
+            "source": "official",
+            "source_type": "remote_http",
+            "implementation_type": "mcp_server",
+            "verification_status": "auth_required",
+            "support_status": "active",
+            "capabilities": ["Remote MCP Tools"],
+            "configFields": [],
+        })
 
         # 3. Toggle Notion -> needs_oauth=True, creates personal connector
         res_tog = client.post("/api/marketplace/connectors/notion/toggle", json={"enabled": True})
@@ -232,6 +252,7 @@ def test_marketplace_e2e_lifecycle_and_user_isolation(monkeypatch):
         assert pc_after["tools"] == []
         assert "oauth_tokens" not in (pc_after.get("advanced") or {})
     finally:
+        marketplace.clear_all_connectors()
         server.app.dependency_overrides.pop(server.require_user, None)
         mcp_client._SHARED_MCP_HTTP_CLIENT = None
 
