@@ -734,12 +734,10 @@ class ReActAgent:
                     str((item.get("advanced") or {}).get("marketplace_id") or ""): item
                     for item in (personal or [])
                 }
-                seen_marketplace_ids = set()
                 for connector in AVAILABLE_CONNECTORS:
                     if not connector.get("mcpUrl"):
                         continue
                     connector_id = str(connector.get("id") or "")
-                    seen_marketplace_ids.add(connector_id)
                     linked = personal_by_marketplace_id.get(connector_id)
                     connected = bool(linked and linked.get("is_connected") and not linked.get("reconnect_required"))
                     assigned = not bot_scoped or connector_id in allowed_connector_ids
@@ -923,6 +921,8 @@ class ReActAgent:
                     active_prompt += f"\n\n[Active Marketplace Skills: {', '.join(sorted(list(installed_skills))[:20])}]"
                     from marketplace import get_skill_readme_content
                     for skill_id in sorted(installed_skills)[:15]:
+                        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", skill_id) or ".." in skill_id:
+                            continue
                         try:
                             skill_content = await asyncio.to_thread(get_skill_readme_content, skill_id)
                             if skill_content:
