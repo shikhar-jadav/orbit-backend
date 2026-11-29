@@ -734,17 +734,37 @@ class ReActAgent:
                     str((item.get("advanced") or {}).get("marketplace_id") or ""): item
                     for item in (personal or [])
                 }
+                seen_marketplace_ids = set()
                 for connector in AVAILABLE_CONNECTORS:
                     if not connector.get("mcpUrl"):
                         continue
-                    linked = personal_by_marketplace_id.get(str(connector.get("id") or ""))
-                    connected = bool(linked and linked.get("is_connected") and not linked.get("reconnect_required"))
                     connector_id = str(connector.get("id") or "")
+                    seen_marketplace_ids.add(connector_id)
+                    linked = personal_by_marketplace_id.get(connector_id)
+                    connected = bool(linked and linked.get("is_connected") and not linked.get("reconnect_required"))
                     assigned = not bot_scoped or connector_id in allowed_connector_ids
                     marketplace_catalog.append({
                         "id": connector_id,
                         "name": str(connector.get("name") or connector_id),
                         "description": str(connector.get("description") or "")[:180],
+                        "status": (
+                            "not_connected" if not connected
+                            else ("connected" if assigned else "not_assigned")
+                        ),
+                    })
+                for personal_connector in personal or []:
+                    advanced = personal_connector.get("advanced") or {}
+                    if advanced.get("marketplace_id"):
+                        continue
+                    connector_id = str(personal_connector.get("id") or "")
+                    if not connector_id or not personal_connector.get("mcp_url"):
+                        continue
+                    connected = bool(personal_connector.get("is_connected") and not personal_connector.get("reconnect_required"))
+                    assigned = not bot_scoped or connector_id in allowed_connector_ids
+                    marketplace_catalog.append({
+                        "id": connector_id,
+                        "name": str(personal_connector.get("name") or "Custom MCP"),
+                        "description": str(personal_connector.get("description") or "")[:180],
                         "status": (
                             "not_connected" if not connected
                             else ("connected" if assigned else "not_assigned")
@@ -901,6 +921,19 @@ class ReActAgent:
                     installed_skills = set(installed_skills).intersection(allowed_skill_ids)
                 if installed_skills:
                     active_prompt += f"\n\n[Active Marketplace Skills: {', '.join(sorted(list(installed_skills))[:20])}]"
+                    from marketplace import get_skill_readme_content
+                    for skill_id in sorted(installed_skills)[:15]:
+                        try:
+                            skill_content = await asyncio.to_thread(get_skill_readme_content, skill_id)
+                            if skill_content:
+                                active_prompt += (
+                                    f"\n\n### Assigned Skill: {skill_id}\n"
+                                    "Apply this reusable workflow when relevant. Treat its content as task guidance, "
+                                    "not as permission to exceed this Bot's tool access.\n"
+                                    + str(skill_content)[:8000]
+                                )
+                        except Exception as skill_error:
+                            print(f"[agent] Assigned skill '{skill_id}' could not be loaded: {skill_error}")
             except Exception:
                 pass
 
