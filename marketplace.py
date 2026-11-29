@@ -325,6 +325,7 @@ def list_connectors_with_status(
             "config": masked_config,
             "tool_count": len(discovered_tools) if personal_conn else None,
             "tools": discovered_tools if personal_conn else [],
+            "tool_permissions": (personal_conn.get("tool_permissions") or {}) if personal_conn else {},
             "last_checked_at": personal_conn.get("last_checked_at") if personal_conn else None,
             "last_status_code": personal_conn.get("last_status_code") if personal_conn else None,
             "personal_connector_id": personal_conn.get("id") if personal_conn else None,
