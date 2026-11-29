@@ -243,6 +243,12 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
             "Research carefully and cite sources.",
             description="Research assistant",
             personality="Concise and methodical.",
+            capabilities={
+                "builtin_tools": ["workspace_files"],
+                "connector_ids": ["github"],
+                "skill_ids": ["code-review"],
+                "tool_permissions": {"github:create_issue": "approval"},
+            },
         )
         bot_thread = server.bot_store.create_bot_thread(
             str(self.test_user["user_id"]), bot["id"]
@@ -266,9 +272,37 @@ class TestAGUIEndpoint(unittest.IsolatedAsyncioTestCase):
             "Concise and methodical.",
         )
         self.assertEqual(
+            server.agent.last_run_kwargs["bot_capabilities"]["connector_ids"],
+            ["github"],
+        )
+        self.assertEqual(
+            server.agent.last_run_kwargs["bot_capabilities"]["builtin_tools"],
+            ["workspace_files"],
+        )
+        self.assertEqual(
             server.agent.last_thread_context,
             f"bot_{bot['id']}",
         )
+
+
+class TestBotCapabilityNormalization(unittest.TestCase):
+    def test_bot_capabilities_are_allowlisted_and_core_runtime_tools_remain_available(self):
+        normalized = server._normalize_bot_capabilities({
+            "builtin_tools": ["workspace_files", "not_a_real_tool"],
+            "connector_ids": ["github", " github", "", "github"],
+            "skill_ids": ["code-review"],
+            "tool_permissions": {
+                "github:create_issue": "approval",
+                "github:delete_repository": "dangerous",
+            },
+        })
+        self.assertIn("workspace_files", normalized["builtin_tools"])
+        self.assertNotIn("not_a_real_tool", normalized["builtin_tools"])
+        self.assertIn("manage_memory", normalized["builtin_tools"])
+        self.assertIn("search_available_tools", normalized["builtin_tools"])
+        self.assertEqual(normalized["connector_ids"], ["github"])
+        self.assertEqual(normalized["skill_ids"], ["code-review"])
+        self.assertEqual(normalized["tool_permissions"], {"github:create_issue": "approval"})
 
 
 class TestConversationVersionEndpoints(unittest.IsolatedAsyncioTestCase):
