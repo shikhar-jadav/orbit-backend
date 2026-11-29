@@ -6352,9 +6352,17 @@ async def chat_endpoint(
         raise HTTPException(status_code=500, detail="Agent is not initialized. Check .env")
 
     user_id = current_user["user_id"]
+    bot_config = (
+        bot_store.get_bot_for_thread(str(user_id), str(request.thread_id))
+        if bot_store is not None and request.thread_id else None
+    )
     active_user_id_var.set(user_id)
     active_memory_store_var.set(memory_store)
     active_proactive_store_var.set(proactive_store)
+    active_bot_id_var.set(str(bot_config["id"]) if bot_config else None)
+    active_thread_id_var.set(
+        f"bot_{bot_config['id']}" if bot_config else (request.thread_id or "default")
+    )
     settings = chat_store.get_settings(user_id=user_id)
     target_model = request.model or settings["model"]
     target_provider_index = (
@@ -6378,6 +6386,10 @@ async def chat_endpoint(
             target_user_id=user_id,
             chat_store=chat_store,
             active_interrupts=None,
+            bot_id=str(bot_config["id"]) if bot_config else None,
+            bot_instructions=str(bot_config["instructions"]) if bot_config else None,
+            bot_personality=str(bot_config.get("personality") or "") if bot_config else None,
+            bot_capabilities=bot_config.get("capabilities") or {} if bot_config else None,
         ):
             etype = event.get("type")
             edata = event.get("data", {})
