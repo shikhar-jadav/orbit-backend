@@ -1608,6 +1608,7 @@ class ReActAgent:
                                     approved_tools=approved_tools,
                                     bot_tool_permissions=bot_tool_permissions,
                                     routine_tool_permissions=routine_tool_permissions,
+                                    custom_rules=custom_approval_rules,
                                 custom_rules=custom_approval_rules,
                                 )
                                 if p_dec.blocked:
@@ -1683,6 +1684,7 @@ class ReActAgent:
                                     approved_tools=approved_tools,
                                     bot_tool_permissions=bot_tool_permissions,
                                     routine_tool_permissions=routine_tool_permissions,
+                                    custom_rules=custom_approval_rules,
                                 )
                                 if p_dec.blocked:
                                     tool_result = f"Action blocked: {p_dec.reason}"
@@ -1790,6 +1792,7 @@ class ReActAgent:
                                 approved_tools=approved_tools,
                                 bot_tool_permissions=bot_tool_permissions,
                                     routine_tool_permissions=routine_tool_permissions,
+                                    custom_rules=custom_approval_rules,
                             )
 
                             if mcp_precheck_error:
