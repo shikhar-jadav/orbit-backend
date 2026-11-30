@@ -45,3 +45,30 @@ def test_resume_rejects_checkpoint_with_missing_or_changed_tool_call():
     with pytest.raises(RuntimeError, match="tool-call ID"):
         _restore_checkpoint_tool_call(serialized, "missing-call", "create_comment")
 
+
+def test_approved_checkpoint_dispatch_fails_closed_when_claim_fails():
+    from agent import _require_checkpoint_tool_started
+
+    class CheckpointStore:
+        def __init__(self):
+            self.calls = []
+
+        def mark_execution_checkpoint_tool_started(self, approval_id, user_id):
+            self.calls.append((approval_id, user_id))
+            return False
+
+    store = CheckpointStore()
+    with pytest.raises(RuntimeError, match="Could not safely claim"):
+        _require_checkpoint_tool_started(store, "approval-1", "user-1")
+
+    assert store.calls == [("approval-1", "user-1")]
+
+
+def test_approved_checkpoint_dispatch_accepts_successful_claim():
+    from agent import _require_checkpoint_tool_started
+
+    class CheckpointStore:
+        def mark_execution_checkpoint_tool_started(self, approval_id, user_id):
+            return approval_id == "approval-1" and user_id == "user-1"
+
+    _require_checkpoint_tool_started(CheckpointStore(), "approval-1", "user-1")

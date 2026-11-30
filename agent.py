@@ -180,6 +180,18 @@ def _restore_checkpoint_tool_call(
     return restored_messages, matching_message
 
 
+def _require_checkpoint_tool_started(
+    chat_store: Any,
+    approval_id: str,
+    user_id: Optional[str],
+) -> None:
+    """Fail closed when a durable approval cannot claim its side-effect boundary."""
+    if not chat_store.mark_execution_checkpoint_tool_started(approval_id, user_id):
+        raise RuntimeError(
+            "Could not safely claim the approved tool action; execution was stopped."
+        )
+
+
 def _collapse_exact_repeated_response(text: str) -> str:
     """Remove a response block repeated verbatim by successive agent turns."""
     value = (text or "").strip()
@@ -1843,9 +1855,9 @@ class ReActAgent:
                                             chat_store.update_approval(
                                                 request_id, status="approved", decision=user_decision, user_id=target_user_id
                                             )
+                                            if request_id in checkpoint_approval_ids.values():
+                                                _require_checkpoint_tool_started(chat_store, request_id, target_user_id)
                                             try:
-                                                if request_id in checkpoint_approval_ids.values():
-                                                    chat_store.mark_execution_checkpoint_tool_started(request_id, target_user_id)
                                                 tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
                                                 chat_store.record_audit_log(
                                                     user_id=target_user_id, thread_id=None, tool_name=tool_name,
@@ -2053,13 +2065,14 @@ class ReActAgent:
                                         chat_store.update_approval(
                                             request_id, status="approved", decision=user_decision, user_id=target_user_id
                                         )
+                                        if request_id in checkpoint_approval_ids.values():
+                                            _require_checkpoint_tool_started(chat_store, request_id, target_user_id)
                                         try:
                                             custom_headers = {
                                                 str(h.get("key", "")).strip(): str(h.get("value", ""))
                                                 for h in (conn.get("headers") or [])
                                                 if isinstance(h, dict) and str(h.get("key", "")).strip()
                                             }
-                                            chat_store.mark_execution_checkpoint_tool_started(request_id, target_user_id)
                                             tool_result = await _execute_mcp_tool_with_auto_refresh(
                                                 conn, raw_mcp_name,
                                                 tool_args if isinstance(tool_args, dict) else {},
