@@ -452,6 +452,9 @@ def _initialize_application_state() -> None:
             print(f"[SECURITY] Invalid INTEGRATION_ENCRYPTION_KEY; failing closed: {key_err}", flush=True)
             provider_integration_store = ProviderIntegrationStore(database, encryption_key="")
         try:
+            expired_approvals = chat_store.expire_stale_execution_checkpoints(ttl_seconds=1800)
+            if expired_approvals:
+                print(f"[SECURITY] Expired {expired_approvals} background approvals after 30 minutes.", flush=True)
             interrupted_approvals = chat_store.interrupt_pending_approvals()
             if interrupted_approvals:
                 print(
@@ -7170,18 +7173,31 @@ async def resume_chat_interrupt_endpoint(
 ):
     """Resume only an interrupt belonging to the authenticated user."""
     user_id = current_user["user_id"]
-    if ACTIVE_CHAT_INTERRUPT_OWNERS.get(interrupt_id) != user_id:
+    approval = chat_store.get_approval(interrupt_id)
+    if approval and str(approval.get("user_id") or "") != user_id:
         raise HTTPException(status_code=404, detail="Interrupt not found.")
 
     fut = ACTIVE_CHAT_INTERRUPTS.get(interrupt_id)
-    if not fut or fut.done():
-        raise HTTPException(status_code=410, detail="This interrupt has expired. Please retry the action.")
+    if fut is not None and fut.done():
+        fut = None
+    live_owner = ACTIVE_CHAT_INTERRUPT_OWNERS.get(interrupt_id) == user_id
+    checkpoint = chat_store.get_execution_checkpoint(interrupt_id, user_id=user_id) if approval else None
 
-    approval = chat_store.get_approval(interrupt_id)
-    if approval and approval.get("user_id") != user_id:
-        raise HTTPException(status_code=404, detail="Interrupt not found.")
-    if approval and approval.get("status") != "pending":
-        raise HTTPException(status_code=409, detail="This approval has already been resolved.")
+    if approval:
+        # The persisted approval row is authoritative after a process restart;
+        # an in-memory Future is no longer required for routine-owned checkpoints.
+        if approval.get("status") != "pending":
+            raise HTTPException(status_code=409, detail="This approval has already been resolved.")
+        if checkpoint and checkpoint.get("state") != "waiting_approval":
+            raise HTTPException(status_code=409, detail="This approval is already being processed.")
+        if not fut and not checkpoint:
+            raise HTTPException(status_code=410, detail="This approval cannot be resumed. Retry the task from its original conversation.")
+    else:
+        # Non-approval questions are ephemeral and still require their live interrupt owner.
+        if not live_owner:
+            raise HTTPException(status_code=404, detail="Interrupt not found.")
+        if not fut:
+            raise HTTPException(status_code=410, detail="This interrupt has expired. Please retry the action.")
 
     data_dict = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
     action = str(data_dict.get("action") or "").lower()
@@ -7260,17 +7276,38 @@ async def resume_chat_interrupt_endpoint(
 
     data_dict["action"] = "decline" if explicit_decline else ("approve" if explicit_approve else action)
     if approval and approval.get("status") == "pending":
-        chat_store.update_approval(
-            interrupt_id,
-            status="rejected" if explicit_decline else "approved",
-            decision=data_dict,
-            user_id=user_id,
-        )
-    fut.set_result(data_dict)
-    ACTIVE_CHAT_INTERRUPT_OWNERS.pop(interrupt_id, None)
+        resolution_status = "rejected" if explicit_decline else "approved"
+        if checkpoint:
+            resolved = chat_store.resolve_approval_checkpoint(
+                interrupt_id,
+                user_id=user_id,
+                status=resolution_status,
+                decision=data_dict,
+            )
+        else:
+            resolved = chat_store.update_approval(
+                interrupt_id,
+                status=resolution_status,
+                decision=data_dict,
+                user_id=user_id,
+            )
+        if not resolved:
+            raise HTTPException(status_code=409, detail="This approval was already resolved by another request.")
 
-    print(f"[Interrupt Resume] Resumed interrupt '{interrupt_id}' for its owner.")
-    return {"ok": True, "resumed": True}
+    if fut and not fut.done():
+        fut.set_result(data_dict)
+        ACTIVE_CHAT_INTERRUPT_OWNERS.pop(interrupt_id, None)
+        print(f"[Interrupt Resume] Resumed live interrupt '{interrupt_id}' for its owner.")
+        return {"ok": True, "resumed": True, "durable": bool(checkpoint)}
+
+    if checkpoint:
+        if proactive_engine is None:
+            raise HTTPException(status_code=503, detail="Approval was saved, but the routine worker is not available yet.")
+        asyncio.create_task(proactive_engine.resume_approval_checkpoint(interrupt_id))
+        print(f"[Interrupt Resume] Queued durable routine checkpoint '{interrupt_id}' for its owner.")
+        return {"ok": True, "resumed": True, "durable": True, "queued": True}
+
+    raise HTTPException(status_code=410, detail="This interrupt has expired. Please retry the action.")
 
 
 @app.get("/approvals")
