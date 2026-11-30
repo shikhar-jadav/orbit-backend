@@ -378,12 +378,16 @@ def _get_proactive_store():
     return store
 
 
-def _find_routine_by_id_or_keyword(store, user_id: str, target: str):
+def _find_routine_by_id_or_keyword(store, user_id: str, target: str, bot_id: Optional[str] = None):
     clean = str(target).strip()
     r = store.get_routine(clean)
-    if r and (not user_id or r.get("user_id") == user_id or user_id == "default_user"):
+    if (
+        r
+        and (not user_id or r.get("user_id") == user_id or user_id == "default_user")
+        and r.get("bot_id") == bot_id
+    ):
         return r
-    routines = store.list_routines(user_id=user_id)
+    routines = store.list_routines(user_id=user_id, bot_id=bot_id, bot_scope=True)
     matched = [
         item for item in routines
         if clean.lower() in item.get("name", "").lower()
@@ -722,7 +726,7 @@ def manage_routine(
         count = len(all_routines)
         return f"Successfully deleted all {count} scheduled routine(s) / reminder(s)."
 
-    routine = _find_routine_by_id_or_keyword(store, user_id, routine_id)
+    routine = _find_routine_by_id_or_keyword(store, user_id, routine_id, bot_id)
     if not routine or routine.get("bot_id") != bot_id:
         return f"Routine matching '{routine_id}' was not found in this assistant's automations."
 
