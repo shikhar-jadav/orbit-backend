@@ -3323,13 +3323,19 @@ class PostgresChatStore:
     def get_approval(self, approval_id: str) -> Optional[Dict[str, Any]]:
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT * FROM approvals WHERE id = %s",
+                """
+                SELECT a.*,
+                    (SELECT c.state FROM agent_execution_checkpoints AS c
+                     WHERE c.approval_id = a.id) AS execution_state
+                FROM approvals AS a WHERE a.id = %s
+                """,
                 (approval_id,),
             ).fetchone()
         if not row:
             return None
         return {
             "id": row["id"],
+            "execution_state": row.get("execution_state"),
             "user_id": row["user_id"],
             "thread_id": row["thread_id"],
             "tool_name": row["tool_name"],
@@ -3349,7 +3355,12 @@ class PostgresChatStore:
         status: Optional[str] = None,
         limit: int = 50,
     ) -> List[Dict[str, Any]]:
-        query = "SELECT * FROM approvals"
+        query = """
+            SELECT a.*,
+                (SELECT c.state FROM agent_execution_checkpoints AS c
+                 WHERE c.approval_id = a.id) AS execution_state
+            FROM approvals AS a
+        """
         params: List[Any] = []
         conds: List[str] = []
         if user_id:
@@ -3369,6 +3380,7 @@ class PostgresChatStore:
         return [
             {
                 "id": r["id"],
+                "execution_state": r.get("execution_state"),
                 "user_id": r["user_id"],
                 "thread_id": r["thread_id"],
                 "tool_name": r["tool_name"],
@@ -3383,6 +3395,54 @@ class PostgresChatStore:
             }
             for r in rows
         ]
+
+    def resolve_approval_checkpoint(
+        self,
+        approval_id: str,
+        *,
+        user_id: str,
+        status: str,
+        decision: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve an approval and its durable checkpoint in one PostgreSQL transaction."""
+        if status not in {"approved", "rejected"}:
+            raise ValueError("Approval resolution must be approved or rejected.")
+        now = _utc_now()
+        decision_json = json.dumps(_redact_sensitive_payload(decision or {}), ensure_ascii=False)
+        with self._connection() as connection:
+            checkpoint = connection.execute(
+                """
+                SELECT state FROM agent_execution_checkpoints
+                WHERE approval_id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (approval_id, user_id),
+            ).fetchone()
+            if checkpoint and checkpoint["state"] != "waiting_approval":
+                return None
+
+            updated = connection.execute(
+                """
+                UPDATE approvals
+                SET status = %s, decision_json = %s, resolved_at = %s
+                WHERE id = %s AND user_id = %s AND status = 'pending'
+                RETURNING id
+                """,
+                (status, decision_json, now, approval_id, user_id),
+            ).fetchone()
+            if not updated:
+                return None
+
+            if checkpoint:
+                connection.execute(
+                    """
+                    UPDATE agent_execution_checkpoints
+                    SET state = %s, updated_at = %s
+                    WHERE approval_id = %s AND user_id = %s AND state = 'waiting_approval'
+                    """,
+                    (status, now, approval_id, user_id),
+                )
+        return self.get_approval(approval_id)
 
     def record_audit_log(
         self,
