@@ -353,8 +353,9 @@ def evaluate_policy(
         "args": redact_sensitive_data(tool_args if isinstance(tool_args, dict) else {}),
     }
 
+    tool_alias_context = "web search internet search" if "tavily_search" in clean_name else ""
     action_context = " ".join([
-        tool_name, raw_mcp_name, conn_name, action_summary,
+        tool_name, raw_mcp_name, conn_name, action_summary, tool_alias_context,
         json.dumps(redact_sensitive_data(tool_args if isinstance(tool_args, dict) else {}), ensure_ascii=False, default=str),
     ])
     matched_rules = [
