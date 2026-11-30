@@ -7109,6 +7109,48 @@ async def regenerate_chat_endpoint(
 
 
 
+class CustomApprovalRuleInput(BaseModel):
+    id: Optional[str] = None
+    effect: str
+    description: str
+    enabled: bool = True
+
+
+class CustomApprovalRulesUpdateRequest(BaseModel):
+    rules: List[CustomApprovalRuleInput] = Field(default_factory=list)
+
+
+@app.get("/settings/approval-rules")
+@app.get("/api/settings/approval-rules")
+async def get_custom_approval_rules(current_user: Dict[str, Any] = Depends(require_user)):
+    return {"rules": chat_store.get_custom_approval_rules(current_user["user_id"])}
+
+
+@app.put("/settings/approval-rules")
+@app.put("/api/settings/approval-rules")
+async def update_custom_approval_rules(
+    payload: CustomApprovalRulesUpdateRequest,
+    current_user: Dict[str, Any] = Depends(require_user),
+):
+    if len(payload.rules) > 20:
+        raise HTTPException(status_code=422, detail="You can create up to 20 Custom Rules.")
+    normalized = []
+    for rule in payload.rules:
+        effect = str(rule.effect or "").lower()
+        description = str(rule.description or "").strip()
+        if effect not in {"allow", "ask"}:
+            raise HTTPException(status_code=422, detail="Rule effect must be Allow or Ask First.")
+        if not description or len(description) > 1000:
+            raise HTTPException(status_code=422, detail="Each rule needs a description of 1–1000 characters.")
+        normalized.append({
+            "id": rule.id,
+            "effect": effect,
+            "description": description,
+            "enabled": rule.enabled,
+        })
+    return {"rules": chat_store.save_custom_approval_rules(current_user["user_id"], normalized)}
+
+
 class ChatInterruptResumeRequest(BaseModel):
     action: str = ""  # "approve", "decline", "skip", "answer"
     always_allow: bool = False
