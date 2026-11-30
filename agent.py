@@ -112,7 +112,7 @@ async def _await_action_approval(
     try:
         return await asyncio.wait_for(asyncio.shield(future), timeout=max(1.0, float(timeout_seconds)))
     except asyncio.TimeoutError:
-        return {"action": "decline", "reason": "Approval timed out after 5 minutes."}
+        return {"action": "decline", "reason": f"Approval timed out after {max(1, int(timeout_seconds // 60))} minutes."}
     except Exception as exc:
         return {"action": "decline", "reason": str(exc)}
     finally:
