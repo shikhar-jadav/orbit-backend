@@ -250,11 +250,13 @@ def evaluate_policy(
     approved_tools: Optional[Set[str]] = None,
     user_policy: Optional[Dict[str, Any]] = None,
     bot_tool_permissions: Optional[Dict[str, str]] = None,
+    routine_tool_permissions: Optional[Dict[str, str]] = None,
 ) -> PolicyDecision:
     """Evaluate an action before execution. Critical actions always need fresh approval."""
     approved_tools = approved_tools or set()
     user_policy = user_policy or {}
     bot_tool_permissions = bot_tool_permissions or {}
+    routine_tool_permissions = routine_tool_permissions or {}
     conn_name = connector_info.get("name", "Workspace") if connector_info else "Workspace"
     conn_id = connector_info.get("id") if connector_info else None
 
@@ -276,11 +278,21 @@ def evaluate_policy(
         or bot_tool_permissions.get(tool_name)
         or bot_tool_permissions.get(tool_name.lower())
     )
-    # Explicit block/ask rules at either scope override a broader allow.
+    routine_perm = (
+        routine_tool_permissions.get(f"{conn_id}:{raw_mcp_name}")
+        or routine_tool_permissions.get(f"{conn_id}:{raw_mcp_name.lower()}")
+        or routine_tool_permissions.get(f"builtin:{tool_name}")
+        or routine_tool_permissions.get(f"builtin:{tool_name.lower()}")
+        or routine_tool_permissions.get(raw_mcp_name)
+        or routine_tool_permissions.get(raw_mcp_name.lower())
+        or routine_tool_permissions.get(tool_name)
+        or routine_tool_permissions.get(tool_name.lower())
+    )
+    # Any explicit block or ask-first rule wins over an allow at another scope.
     configured_perm = (
-        "block" if "block" in {connector_perm, bot_perm}
-        else "approval" if "approval" in {connector_perm, bot_perm}
-        else "allow" if "allow" in {connector_perm, bot_perm}
+        "block" if "block" in {connector_perm, bot_perm, routine_perm}
+        else "approval" if "approval" in {connector_perm, bot_perm, routine_perm}
+        else "allow" if "allow" in {connector_perm, bot_perm, routine_perm}
         else None
     )
     clean_name = tool_name.lower()
