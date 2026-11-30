@@ -763,6 +763,7 @@ class ReActAgent:
                         if isinstance(item, dict)
                         and str(item.get("effect") or "").lower() in {"allow", "ask", "ask_first"}
                         and isinstance(item.get("description"), str)
+                        and item.get("enabled", True) is not False
                     ]
             except Exception as rule_error:
                 print(f"[agent] Custom approval rules unavailable; using safe defaults: {rule_error}")
