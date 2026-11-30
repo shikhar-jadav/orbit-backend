@@ -19,6 +19,8 @@ from langchain_core.messages import (
     HumanMessage,
     SystemMessage,
     ToolMessage,
+    message_to_dict,
+    messages_from_dict,
 )
 from langgraph.graph import StateGraph, START, END, MessagesState
 from langgraph.prebuilt import ToolNode, tools_condition
@@ -49,6 +51,7 @@ def _start_action_approval(
     connector_id: Optional[str] = None,
     connector_name: Optional[str] = None,
     approval_context: Optional[Dict[str, Any]] = None,
+    execution_checkpoint: Optional[Dict[str, Any]] = None,
 ) -> Optional[tuple[str, asyncio.Future, list[dict[str, Any]]]]:
     """Create a durable, owner-bound approval and return the events to stream."""
     if not target_user_id or chat_store is None or active_interrupts is None or active_interrupt_owners is None:
@@ -69,6 +72,30 @@ def _start_action_approval(
     except Exception as exc:
         print(f"[agent] Approval persistence failed; blocking action: {exc}")
         return None
+
+    if execution_checkpoint is not None:
+        try:
+            checkpoint_payload = dict(execution_checkpoint)
+            checkpoint_payload["approval_id"] = request_id
+            chat_store.save_execution_checkpoint(
+                approval_id=request_id,
+                user_id=target_user_id,
+                payload=checkpoint_payload,
+                routine_id=(approval_context or {}).get("routine_id"),
+                run_id=(approval_context or {}).get("run_id"),
+            )
+        except Exception as checkpoint_error:
+            try:
+                chat_store.update_approval(
+                    request_id,
+                    status="interrupted",
+                    decision={"reason": "Orbit could not securely persist this background execution checkpoint. The action was blocked."},
+                    user_id=target_user_id,
+                )
+            except Exception:
+                pass
+            print(f"[agent] Durable approval checkpoint failed; blocking action: {checkpoint_error}")
+            return None
 
     active_interrupts[request_id] = future
     active_interrupts[tool_id] = future
@@ -714,6 +741,8 @@ class ReActAgent:
         bot_system_prompt: Optional[str] = None,
         thread_id: Optional[str] = None,
         bot_runtime: Optional[BotRuntime] = None,
+        resume_checkpoint: Optional[Dict[str, Any]] = None,
+        resume_decision: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Asynchronously streams tokens and tool execution events for SSE.
@@ -727,6 +756,21 @@ class ReActAgent:
             - {"type": "done", "data": {"content": "...", "provider": {...}}}
             - {"type": "error", "data": {"error": "..."}}
         """
+        resume_checkpoint_row = resume_checkpoint if isinstance(resume_checkpoint, dict) else None
+        resume_payload = (
+            resume_checkpoint_row.get("payload")
+            if isinstance(resume_checkpoint_row, dict) and isinstance(resume_checkpoint_row.get("payload"), dict)
+            else resume_checkpoint_row
+        ) or {}
+        resume_pending_tool = resume_payload.get("pending_tool") if isinstance(resume_payload, dict) else {}
+        if not isinstance(resume_pending_tool, dict):
+            resume_pending_tool = {}
+        resume_pending_tool_id = str(resume_pending_tool.get("tool_call_id") or "")
+        resume_approval_id = str(resume_payload.get("approval_id") or "") if resume_payload else ""
+        resume_action = str((resume_decision or {}).get("action") or "").lower()
+        resume_is_approved = resume_action in {"approve", "approved", "allow", "yes", "proceed", "once", "continue"}
+        resume_is_denied = resume_action in {"decline", "rejected", "reject", "block", "deny", "cancel", "skip", "expired"}
+        resume_is_tool_completed = bool(resume_payload.get("pending_tool_completed"))
         # Build an isolated bot runtime & execution context instead of mutating the shared Orbit prompt.
         if bot_runtime is None and bot_id:
             bot_runtime = BotRuntime.from_fields(
@@ -1176,6 +1220,23 @@ class ReActAgent:
                             if c_info.get("is_cohosted") or c_info.get("id") == "marketplace_gmail_mcp" or "gmail" in c_info.get("name", "").lower():
                                 active_mcp_tools[b_name] = t_entry
 
+                    # Dynamic MCP tools discovered in the original agent turn are re-bound
+                    # by connector + raw tool name, preserving the original model tool-call alias.
+                    if resume_pending_tool.get("connector_id") and resume_pending_tool.get("name"):
+                        requested_connector = str(resume_pending_tool.get("connector_id"))
+                        requested_raw_name = str(resume_pending_tool.get("name"))
+                        requested_bound_name = str(resume_pending_tool.get("bound_name") or requested_raw_name)
+                        for candidate in list(all_catalog_tools.values()):
+                            candidate_conn = candidate.get("conn") or {}
+                            if (
+                                str(candidate_conn.get("id") or "") == requested_connector
+                                and str(candidate.get("raw_name") or "") == requested_raw_name
+                            ):
+                                restored_entry = dict(candidate)
+                                restored_entry["bound_name"] = requested_bound_name
+                                active_mcp_tools[requested_bound_name] = restored_entry
+                                break
+
                     for bound_name, t_entry in active_mcp_tools.items():
                         mcp_tool_defs.append(t_entry["def"])
                         mcp_tool_handlers[bound_name] = (t_entry["conn"], t_entry["raw_name"], t_entry["perm"])
@@ -1221,6 +1282,24 @@ class ReActAgent:
                 lightweight_turn=lightweight_turn,
             )
 
+            seeded_gathered = None
+            if resume_payload:
+                restored_messages = messages_from_dict(resume_payload.get("messages") or [])
+                if not restored_messages or not isinstance(restored_messages[-1], AIMessage):
+                    raise RuntimeError("Saved approval checkpoint does not contain the original assistant tool-call message.")
+                seeded_gathered = restored_messages.pop()
+                if not getattr(seeded_gathered, "tool_calls", None):
+                    raise RuntimeError("Saved approval checkpoint is missing its pending tool calls.")
+                matching_call = next(
+                    (item for item in seeded_gathered.tool_calls if str(item.get("id") or "") == resume_pending_tool_id),
+                    None,
+                )
+                if not matching_call:
+                    raise RuntimeError("Saved approval checkpoint tool-call ID does not match the original assistant message.")
+                if str(matching_call.get("name") or "") != str(resume_pending_tool.get("bound_name") or resume_pending_tool.get("name") or ""):
+                    raise RuntimeError("Saved approval checkpoint tool name no longer matches the original assistant message.")
+                messages = restored_messages
+
             max_attempts = self.provider_manager.get_provider_count() if (self.enable_failover and target_provider_index is None) else 1
             attempt = 0
 
@@ -1254,24 +1333,72 @@ class ReActAgent:
             )
 
             # 2. ReAct Streaming Loop
-            final_answer_text = ""
+            final_answer_text = str(resume_payload.get("final_answer_text") or "") if resume_payload else ""
             last_tool_outputs: List[str] = []
             # Prevent duplicate file mutations when the model repeats an identical
             # workspace write tool call within one ReAct run.
             executed_workspace_writes: Dict[str, str] = {}
-            current_turn = 0
-            resumed_from_interrupt = False
+            current_turn = max(0, int(resume_payload.get("current_turn") or 1) - 1) if resume_payload else 0
+            resumed_from_interrupt = bool(resume_payload)
+            resume_existing_tool_ids = {
+                str(item.tool_call_id)
+                for item in messages
+                if isinstance(item, ToolMessage) and getattr(item, "tool_call_id", None)
+            }
+            resume_checkpoint_tool_results: Dict[str, str] = {}
+            if resume_is_tool_completed and resume_pending_tool_id:
+                resume_checkpoint_tool_results[resume_pending_tool_id] = str(resume_payload.get("pending_tool_result") or "")
+            checkpoint_approval_ids: Dict[str, str] = {}
+            if resume_pending_tool_id and resume_approval_id:
+                checkpoint_approval_ids[resume_pending_tool_id] = resume_approval_id
+            approval_bypass_tool_ids = {resume_pending_tool_id} if resume_payload and resume_is_approved else set()
+            denied_resume_tool_ids = {resume_pending_tool_id} if resume_payload and resume_is_denied and not resume_is_tool_completed else set()
+
+            def build_execution_checkpoint(
+                *,
+                tool_name: str,
+                bound_tool_name: str,
+                tool_args: Dict[str, Any],
+                tool_id: str,
+                connector_id: Optional[str] = None,
+                connector_name: Optional[str] = None,
+            ) -> Optional[Dict[str, Any]]:
+                if not approval_context or not approval_context.get("background_run"):
+                    return None
+                return {
+                    "schema_version": 1,
+                    "user_query": user_query if isinstance(user_query, str) else str(user_query),
+                    "chat_history": chat_history or [],
+                    "messages": [message_to_dict(item) for item in messages],
+                    "final_answer_text": final_answer_text,
+                    "current_turn": current_turn,
+                    "target_model": target_model,
+                    "target_provider_index": target_provider_index,
+                    "thread_id": thread_id,
+                    "approval_context": approval_context or {},
+                    "routine_tool_permissions": routine_tool_permissions or {},
+                    "force_approval": bool(force_approval),
+                    "pending_tool": {
+                        "name": tool_name,
+                        "bound_name": bound_tool_name,
+                        "tool_call_id": tool_id,
+                        "args": tool_args if isinstance(tool_args, dict) else {},
+                        "connector_id": connector_id,
+                        "connector_name": connector_name,
+                    },
+                }
 
             while current_turn < max_turns:
                 current_turn += 1
                 resumed_from_interrupt = False
 
-                gathered = None
+                gathered = seeded_gathered
+                seeded_gathered = None
                 retry_count = 0
                 max_retries = 3
                 turn_attempt = 0
                 turn_emitted_tokens = False
-                while retry_count < max_retries:
+                while retry_count < max_retries and gathered is None:
                     # Respect any active provider cooldown before the initial request of a turn
                     if retry_count == 0:
                         cooldown_remaining = getattr(provider, "cooldown_until", 0.0) - time.monotonic()
@@ -1370,6 +1497,38 @@ class ReActAgent:
                         tool_args = tc.get("args", {})
                         tool_id = tc.get("id") or f"call_{uuid4().hex[:8]}"
 
+                        # Tool results saved before a crash are replayed from the checkpoint,
+                        # never re-invoked. Tool calls completed before the approval remain
+                        # in the restored message list and are skipped as well.
+                        if tool_id in resume_existing_tool_ids:
+                            continue
+                        if tool_id in resume_checkpoint_tool_results:
+                            tool_output = resume_checkpoint_tool_results[tool_id]
+                            yield {
+                                "type": "tool_start",
+                                "data": {"tool": tool_name, "args": tool_args, "tool_call_id": tool_id, "resumed": True},
+                            }
+                            yield {
+                                "type": "tool_end",
+                                "data": {"tool": tool_name, "output": tool_output, "tool_call_id": tool_id, "resumed": True},
+                            }
+                            messages.append(ToolMessage(content=tool_output, tool_call_id=tool_id))
+                            last_tool_outputs.append(tool_output)
+                            continue
+                        if tool_id in denied_resume_tool_ids:
+                            tool_output = "Action declined by the user. Do not execute this action; choose a safe alternative."
+                            yield {
+                                "type": "tool_start",
+                                "data": {"tool": tool_name, "args": tool_args, "tool_call_id": tool_id, "resumed": True},
+                            }
+                            yield {
+                                "type": "tool_end",
+                                "data": {"tool": tool_name, "output": tool_output, "tool_call_id": tool_id, "resumed": True},
+                            }
+                            messages.append(ToolMessage(content=tool_output, tool_call_id=tool_id))
+                            last_tool_outputs.append(tool_output)
+                            continue
+
                         # A repeated identical write call in the same run is almost
                         # always an accidental duplicate tool request. Reuse its
                         # first result without executing or rendering it again.
@@ -1401,6 +1560,12 @@ class ReActAgent:
                                 "tool_call_id": tool_id,
                             },
                         }
+
+                        # Once an approved checkpoint is resumed, mark the side-effect
+                        # boundary before dispatch. A restart from this state is quarantined.
+                        if tool_id in approval_bypass_tool_ids and resume_approval_id and chat_store:
+                            if not chat_store.mark_execution_checkpoint_tool_started(resume_approval_id, target_user_id):
+                                raise RuntimeError("Could not safely claim the approved tool action; execution was stopped.")
 
                         # Execute tool (local ReAct tool or connected personal MCP tool)
                         tool_func = runtime_tools_by_name.get(tool_name)
@@ -1623,11 +1788,18 @@ class ReActAgent:
                                         active_interrupts=active_interrupts,
                                         active_interrupt_owners=active_interrupt_owners,
                                         approval_context=approval_context,
+                                        execution_checkpoint=build_execution_checkpoint(
+                                            tool_name=tool_name,
+                                            bound_tool_name=tool_name,
+                                            tool_args=tool_args,
+                                            tool_id=tool_id,
+                                        ),
                                     )
                                     if approval is None:
                                         tool_result = "Blocked: explicit approval is required, but a secure approval session is unavailable. Retry from the Orbit chat."
                                     else:
                                         request_id, future, approval_events = approval
+                                        checkpoint_approval_ids[tool_id] = request_id
                                         for approval_event in approval_events:
                                             yield approval_event
                                         user_decision = await _await_action_approval(
@@ -1644,6 +1816,8 @@ class ReActAgent:
                                                 request_id, status="approved", decision=user_decision, user_id=target_user_id
                                             )
                                             try:
+                                                if request_id in checkpoint_approval_ids.values():
+                                                    chat_store.mark_execution_checkpoint_tool_started(request_id, target_user_id)
                                                 tool_result = await asyncio.to_thread(tool_func.invoke, tool_args)
                                                 chat_store.record_audit_log(
                                                     user_id=target_user_id, thread_id=None, tool_name=tool_name,
@@ -1811,11 +1985,20 @@ class ReActAgent:
                                     approval_context=approval_context,
                                     connector_id=conn.get("id"),
                                     connector_name=conn.get("name"),
+                                    execution_checkpoint=build_execution_checkpoint(
+                                        tool_name=raw_mcp_name,
+                                        bound_tool_name=tool_name,
+                                        tool_args=tool_args,
+                                        tool_id=tool_id,
+                                        connector_id=str(conn.get("id") or ""),
+                                        connector_name=str(conn.get("name") or ""),
+                                    ),
                                 )
                                 if approval is None:
                                     tool_result = "Blocked: this connector action requires approval, but a secure approval session is unavailable. Retry from the Orbit chat."
                                 else:
                                     request_id, future, approval_events = approval
+                                    checkpoint_approval_ids[tool_id] = request_id
                                     for approval_event in approval_events:
                                         yield approval_event
                                     user_decision = await _await_action_approval(
@@ -1848,6 +2031,7 @@ class ReActAgent:
                                                 for h in (conn.get("headers") or [])
                                                 if isinstance(h, dict) and str(h.get("key", "")).strip()
                                             }
+                                            chat_store.mark_execution_checkpoint_tool_started(request_id, target_user_id)
                                             tool_result = await _execute_mcp_tool_with_auto_refresh(
                                                 conn, raw_mcp_name,
                                                 tool_args if isinstance(tool_args, dict) else {},
@@ -1901,6 +2085,13 @@ class ReActAgent:
                             tool_result = f"Error: Tool '{tool_name}' not found."
 
                         tool_output = str(tool_result)
+                        checkpoint_id = checkpoint_approval_ids.get(tool_id)
+                        if checkpoint_id and chat_store:
+                            chat_store.complete_execution_checkpoint_tool(
+                                checkpoint_id,
+                                tool_output,
+                                target_user_id,
+                            )
                         if write_signature:
                             executed_workspace_writes[write_signature] = tool_output
 
