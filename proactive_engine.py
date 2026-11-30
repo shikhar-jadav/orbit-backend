@@ -1296,7 +1296,7 @@ class ProactiveStore:
         status: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        allowed_types = {"prompt", "trigger", "status", "tool", "assistant", "error"}
+        allowed_types = {"prompt", "trigger", "status", "tool", "assistant", "error", "approval"}
         if entry_type not in allowed_types:
             raise ValueError("Unsupported routine run message type.")
         with self._lock, self._connection() as conn:
