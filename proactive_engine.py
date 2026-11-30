@@ -2219,6 +2219,42 @@ class ProactiveEngine:
                             )
                         elif event_type == "interrupt":
                             request_id = event_data.get("request_id") or event_data.get("interrupt_id")
+
+                            # Background runs may only wait for an approval when the
+                            # request is bound to this account's active approval owner.
+                            # An unowned/orphaned approval must fail closed instead of
+                            # leaving a routine suspended on an unresolvable Future.
+                            if request_id and event_data.get("is_approval"):
+                                approval_future = active_interrupts.get(request_id)
+                                approval_owner = active_interrupt_owners.get(request_id)
+                                if (
+                                    approval_future is not None
+                                    and not approval_future.done()
+                                    and str(approval_owner or "") != str(user_id)
+                                ):
+                                    approval_future.set_result({
+                                        "action": "decline",
+                                        "reason": (
+                                            "No authenticated approval owner is registered for this "
+                                            "background action. Orbit blocked the action."
+                                        ),
+                                    })
+                                    self._record_run_message(
+                                        run_id,
+                                        entry_type="approval",
+                                        status="declined",
+                                        title="Action declined",
+                                        content=(
+                                            "Orbit blocked this action because its approval request "
+                                            "was not bound to an authenticated owner."
+                                        ),
+                                        details={
+                                            "approval_id": request_id,
+                                            "tool_name": event_data.get("tool_name"),
+                                        },
+                                    )
+                                    continue
+
                             self.store.update_run_status(run_id, status="waiting_approval")
                             self._record_run_message(
                                 run_id,
