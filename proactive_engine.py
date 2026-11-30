@@ -1807,6 +1807,21 @@ class ProactiveEngine:
             )
             return {"status": "failed", "error": "The checkpoint is missing its owning routine or run."}
         run = self.store.get_run(run_id) or {}
+        try:
+            self._record_run_message(
+                run_id,
+                entry_type="approval",
+                status="approved" if str((approval.get("decision") or {}).get("action") or "").lower() in {"approve", "approved", "allow", "yes", "proceed", "once", "continue"} else "rejected",
+                title="Approval resolved",
+                content=(
+                    "The user approved the original tool action."
+                    if str((approval.get("decision") or {}).get("action") or "").lower() in {"approve", "approved", "allow", "yes", "proceed", "once", "continue"}
+                    else "The user declined the original tool action."
+                ),
+                details={"approval_id": approval_id, "tool_name": approval.get("tool_name")},
+            )
+        except Exception as transcript_error:
+            logger.warning("Could not record durable approval resolution: %s", transcript_error)
         if run.get("status") == "completed":
             self.chat_store.update_execution_checkpoint(
                 approval_id, state="completed", user_id=str(checkpoint.get("user_id") or "")
@@ -2021,13 +2036,14 @@ class ProactiveEngine:
                 content=f"{event_details.get('source') or 'Event'} · {event_details.get('event_type') or 'event'}",
                 details=event_details,
             )
-        self._record_run_message(
-            run_id,
-            entry_type="status",
-            status="running",
-            title="Execution started",
-            content="Orbit started working on this routine.",
-        )
+        if not _resume_checkpoint:
+            self._record_run_message(
+                run_id,
+                entry_type="status",
+                status="running",
+                title="Execution started",
+                content="Orbit started working on this routine.",
+            )
 
         try:
             # Deliver prompt through isolated agent run or direct response
@@ -2140,6 +2156,7 @@ class ProactiveEngine:
                                 title="Model selected",
                                 content=f"{provider_name}" + (f" · {model_name}" if model_name else ""),
                             )
+                        elif event_type == "tool_start":
                             tool_name = str(event_data.get("tool") or "Tool")
                             self._record_run_message(
                                 run_id,
@@ -2151,6 +2168,7 @@ class ProactiveEngine:
                                     "tool": tool_name,
                                     "args": event_data.get("args") or {},
                                     "tool_call_id": event_data.get("tool_call_id"),
+                                    "resumed": bool(event_data.get("resumed")),
                                 },
                             )
                         elif event_type == "tool_end":
