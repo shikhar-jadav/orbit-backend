@@ -150,6 +150,36 @@ async def _await_action_approval(
 
 
 
+def _restore_checkpoint_tool_call(
+    serialized_messages: List[Dict[str, Any]],
+    pending_tool_call_id: str,
+    expected_tool_name: str,
+) -> tuple[List[BaseMessage], AIMessage]:
+    """Restore the original assistant tool-call message without losing prior tool results."""
+    restored_messages = messages_from_dict(serialized_messages or [])
+    if not restored_messages:
+        raise RuntimeError("Saved approval checkpoint has no original agent messages.")
+
+    matching_message: Optional[AIMessage] = None
+    matching_call: Optional[Dict[str, Any]] = None
+    for saved_message in restored_messages:
+        if not isinstance(saved_message, AIMessage):
+            continue
+        for saved_call in getattr(saved_message, "tool_calls", None) or []:
+            if str(saved_call.get("id") or "") == str(pending_tool_call_id):
+                matching_message = saved_message
+                matching_call = saved_call
+                break
+        if matching_message is not None:
+            break
+
+    if matching_message is None or matching_call is None:
+        raise RuntimeError("Saved approval checkpoint tool-call ID does not match an original assistant message.")
+    if str(matching_call.get("name") or "") != str(expected_tool_name):
+        raise RuntimeError("Saved approval checkpoint tool name no longer matches the original assistant message.")
+    return restored_messages, matching_message
+
+
 def _collapse_exact_repeated_response(text: str) -> str:
     """Remove a response block repeated verbatim by successive agent turns."""
     value = (text or "").strip()
@@ -1285,30 +1315,11 @@ class ReActAgent:
             seeded_gathered = None
             seeded_message_already_present = False
             if resume_payload:
-                restored_messages = messages_from_dict(resume_payload.get("messages") or [])
-                if not restored_messages:
-                    raise RuntimeError("Saved approval checkpoint has no original agent messages.")
-                # A tool-call message may already be followed by ToolMessages for
-                # earlier calls in the same batch. Find the original assistant
-                # message by its persisted tool_call_id instead of assuming it is
-                # the final item in the serialized transcript.
-                matching_message = None
-                matching_call = None
-                for saved_message in restored_messages:
-                    if not isinstance(saved_message, AIMessage):
-                        continue
-                    for saved_call in getattr(saved_message, "tool_calls", None) or []:
-                        if str(saved_call.get("id") or "") == resume_pending_tool_id:
-                            matching_message = saved_message
-                            matching_call = saved_call
-                            break
-                    if matching_message is not None:
-                        break
-                if matching_message is None or matching_call is None:
-                    raise RuntimeError("Saved approval checkpoint tool-call ID does not match an original assistant message.")
-                if str(matching_call.get("name") or "") != str(resume_pending_tool.get("bound_name") or resume_pending_tool.get("name") or ""):
-                    raise RuntimeError("Saved approval checkpoint tool name no longer matches the original assistant message.")
-                seeded_gathered = matching_message
+                restored_messages, seeded_gathered = _restore_checkpoint_tool_call(
+                    resume_payload.get("messages") or [],
+                    resume_pending_tool_id,
+                    str(resume_pending_tool.get("bound_name") or resume_pending_tool.get("name") or ""),
+                )
                 seeded_message_already_present = True
                 messages = restored_messages
 
