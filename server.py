@@ -7166,7 +7166,11 @@ async def resume_chat_interrupt_endpoint(
         data_dict["always_allow"] = False
 
     if explicit_approve and not explicit_decline and payload.always_allow and approval and approval.get("risk_level") != "critical":
-        if payload.connector_id and payload.tool_name:
+        approval_details = approval.get("details") or {}
+        approval_bot_id = approval_details.get("bot_id")
+        # Bot-scoped approvals persist on that Bot only. Never weaken the
+        # account-wide connector policy as a side effect of a Bot decision.
+        if payload.connector_id and payload.tool_name and not approval_bot_id:
             existing = chat_store.get_personal_connector(user_id, payload.connector_id)
             if existing:
                 perms = dict(existing.get("tool_permissions") or {})
@@ -7176,8 +7180,6 @@ async def resume_chat_interrupt_endpoint(
                     payload.connector_id,
                     tool_permissions=perms,
                 )
-        approval_details = approval.get("details") or {}
-        approval_bot_id = approval_details.get("bot_id")
         if approval_bot_id and bot_store is not None and payload.tool_name:
             bot = bot_store.get_bot(user_id, str(approval_bot_id))
             if bot:
