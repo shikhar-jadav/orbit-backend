@@ -2004,6 +2004,7 @@ class ProactiveEngine:
                                 },
                             )
                         elif event_type == "tool_end":
+                            self.store.update_run_status(run_id, status="running")
                             tool_name = str(event_data.get("tool") or "Tool")
                             tool_output = redact_run_text(event_data.get("output", ""), 6000)
                             self._record_run_message(
@@ -2017,7 +2018,7 @@ class ProactiveEngine:
                                     "tool_call_id": event_data.get("tool_call_id"),
                                 },
                             )
-                        elif event_type in ("interrupt", "ask_question"):
+                        elif event_type == "interrupt":
                             request_id = event_data.get("request_id") or event_data.get("interrupt_id")
                             self.store.update_run_status(run_id, status="waiting_approval")
                             self._record_run_message(
