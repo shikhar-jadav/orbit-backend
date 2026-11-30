@@ -72,3 +72,30 @@ def test_approved_checkpoint_dispatch_accepts_successful_claim():
             return approval_id == "approval-1" and user_id == "user-1"
 
     _require_checkpoint_tool_started(CheckpointStore(), "approval-1", "user-1")
+
+def test_checkpoint_completion_failure_is_not_reported_as_success():
+    from agent import _complete_checkpoint_tool_or_raise, CheckpointOutcomeUncertainError
+
+    class CheckpointStore:
+        def complete_execution_checkpoint_tool(self, approval_id, tool_result, user_id):
+            return False
+
+    with pytest.raises(CheckpointOutcomeUncertainError) as error:
+        _complete_checkpoint_tool_or_raise(
+            CheckpointStore(), "approval-2", '{"ok": true}', "user-2", "send_message"
+        )
+
+    assert error.value.approval_id == "approval-2"
+    assert error.value.outcome_uncertain is True
+
+
+def test_checkpoint_completion_requires_durable_persistence():
+    from agent import _complete_checkpoint_tool_or_raise
+
+    class CheckpointStore:
+        def complete_execution_checkpoint_tool(self, approval_id, tool_result, user_id):
+            return True
+
+    _complete_checkpoint_tool_or_raise(
+        CheckpointStore(), "approval-3", '{"ok": true}', "user-3", "send_message"
+    )

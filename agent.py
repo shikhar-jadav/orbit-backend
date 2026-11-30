@@ -215,6 +215,26 @@ def _raise_if_checkpoint_outcome_uncertain(
         raise CheckpointOutcomeUncertainError(approval_id, tool_name) from None
 
 
+def _complete_checkpoint_tool_or_raise(
+    chat_store: Any,
+    approval_id: str,
+    tool_result: str,
+    user_id: Optional[str],
+    tool_name: str,
+) -> None:
+    """Do not continue the agent until the completed side effect is durably saved."""
+    try:
+        saved = chat_store.complete_execution_checkpoint_tool(
+            approval_id,
+            tool_result,
+            user_id,
+        )
+    except Exception:
+        raise CheckpointOutcomeUncertainError(approval_id, tool_name) from None
+    if not saved:
+        raise CheckpointOutcomeUncertainError(approval_id, tool_name)
+
+
 def _collapse_exact_repeated_response(text: str) -> str:
     """Remove a response block repeated verbatim by successive agent turns."""
     value = (text or "").strip()
@@ -2067,7 +2087,7 @@ class ReActAgent:
                                 else:
                                     request_id, future, approval_events = approval
                                     if approval_context and approval_context.get("background_run"):
-                                            checkpoint_approval_ids[tool_id] = request_id
+                                        checkpoint_approval_ids[tool_id] = request_id
                                     for approval_event in approval_events:
                                         yield approval_event
                                     user_decision = await _await_action_approval(
@@ -2159,10 +2179,12 @@ class ReActAgent:
                         tool_output = str(tool_result)
                         checkpoint_id = checkpoint_approval_ids.get(tool_id)
                         if checkpoint_id and chat_store:
-                            chat_store.complete_execution_checkpoint_tool(
+                            _complete_checkpoint_tool_or_raise(
+                                chat_store,
                                 checkpoint_id,
                                 tool_output,
                                 target_user_id,
+                                tool_name,
                             )
                         if write_signature:
                             executed_workspace_writes[write_signature] = tool_output
