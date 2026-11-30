@@ -188,6 +188,7 @@ async def _start_action_approval(
         paused_state = await approval_graph.ainvoke(
             {"approval_payload": payload},
             config=_approval_graph_config(request_id),
+            durability="sync",
         )
         if not paused_state.get("__interrupt__"):
             raise RuntimeError("LangGraph approval node did not enter an interrupt state.")
@@ -257,6 +258,7 @@ async def _await_action_approval(
             resumed_state = await approval_graph.ainvoke(
                 Command(resume=decision),
                 config=_approval_graph_config(request_id),
+                durability="sync",
             )
             resolved = resumed_state.get("decision")
             if not isinstance(resolved, dict):
@@ -812,6 +814,7 @@ class ReActAgent:
         state = await self.approval_graph.ainvoke(
             Command(resume=decision),
             config=_approval_graph_config(approval_id),
+            durability="sync",
         )
         resolved = state.get("decision")
         if not isinstance(resolved, dict):
