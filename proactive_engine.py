@@ -2069,8 +2069,6 @@ class ProactiveEngine:
                                 user_id,
                                 {"type": "proactive_notification", "notification": approval_notification},
                             )
-                        elif event_type == "tool_start":
-                            self.store.update_run_status(run_id, status="running")
                         elif event_type == "token":
                             collected_tokens.append(
                                 event_data.get("token", "")
