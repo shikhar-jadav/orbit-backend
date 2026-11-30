@@ -898,6 +898,7 @@ class ProactiveStore:
         last_run_at: Optional[str] = None,
         routine_type: Optional[str] = None,
         trigger_definition: Optional[Dict[str, Any]] = None,
+        execution_definition: Optional[Dict[str, Any]] = None,
         event_source: Optional[str] = None,
         event_type: Optional[str] = None,
     ) -> bool:
@@ -928,6 +929,9 @@ class ProactiveStore:
                 event_source = trigger_definition.get("source")
             if event_type is None:
                 event_type = trigger_definition.get("event_type")
+        if execution_definition is not None:
+            updates.append("execution_definition = %s")
+            params.append(json.dumps(execution_definition))
         if event_source is not None:
             updates.append("event_source = %s")
             params.append(event_source)
