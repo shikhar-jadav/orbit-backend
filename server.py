@@ -810,7 +810,18 @@ def update_bot_endpoint(bot_id: str, request: BotUpdateRequest, current_user: Di
 def delete_bot_endpoint(bot_id: str, current_user: Dict[str, Any] = Depends(require_user)):
     if bot_store is None:
         raise HTTPException(status_code=503, detail="Bot storage is not ready.")
-    if not bot_store.delete_bot(str(current_user["user_id"]), bot_id):
+    user_id = str(current_user["user_id"])
+    if not bot_store.get_bot(user_id, bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found.")
+    # Remove bot-owned routines and provider subscriptions before deleting the
+    # profile, so no scheduler entry is left pointing at a missing bot.
+    if proactive_store is not None:
+        owned_routines = proactive_store.list_routines(
+            user_id=user_id, bot_id=bot_id, bot_scope=True
+        )
+        for routine in owned_routines:
+            proactive_store.delete_routine(str(routine["id"]))
+    if not bot_store.delete_bot(user_id, bot_id):
         raise HTTPException(status_code=404, detail="Bot not found.")
     return {"deleted": True, "bot_id": bot_id}
 
@@ -7155,6 +7166,25 @@ async def resume_chat_interrupt_endpoint(
                     user_id,
                     payload.connector_id,
                     tool_permissions=perms,
+                )
+        approval_details = approval.get("details") or {}
+        approval_bot_id = approval_details.get("bot_id")
+        if approval_bot_id and bot_store is not None and payload.tool_name:
+            bot = bot_store.get_bot(user_id, str(approval_bot_id))
+            if bot:
+                capabilities = dict(bot.get("capabilities") or {})
+                bot_permissions = dict(capabilities.get("tool_permissions") or {})
+                permission_key = (
+                    f"{payload.connector_id}:{payload.tool_name}"
+                    if payload.connector_id
+                    else f"builtin:{payload.tool_name}"
+                )
+                bot_permissions[permission_key] = "allow"
+                capabilities["tool_permissions"] = bot_permissions
+                bot_store.update_bot(
+                    user_id,
+                    str(approval_bot_id),
+                    capabilities=_normalize_bot_capabilities(capabilities),
                 )
 
     data_dict["action"] = "decline" if explicit_decline else ("approve" if explicit_approve else action)
