@@ -612,6 +612,7 @@ class ProactiveStore:
         execution_definition: Optional[Dict[str, Any]] = None,
         event_source: Optional[str] = None,
         event_type: Optional[str] = None,
+        bot_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         routine_id = f"rtn_{uuid4().hex[:12]}"
         now = utc_now_iso()
@@ -631,17 +632,18 @@ class ProactiveStore:
             conn.execute(
                 """
                 INSERT INTO proactive_routines (
-                    id, user_id, name, action_prompt, trigger_type, routine_type,
+                    id, user_id, bot_id, name, action_prompt, trigger_type, routine_type,
                     schedule_expression, schedule_timezone, schedule_interval_seconds,
                     schedule_display, one_shot, next_run_at,
                     enabled, target_thread_id, webhook_token, webhook_secret,
                     encryption_version, encryption_key_version, credential_status,
                     require_approval, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     routine_id,
                     user_id,
+                    bot_id,
                     name.strip(),
                     action_prompt.strip(),
                     trigger_type,
@@ -849,13 +851,20 @@ class ProactiveStore:
         }
 
     def list_routines(
-        self, user_id: Optional[str] = None, enabled_only: bool = False
+        self, user_id: Optional[str] = None, enabled_only: bool = False,
+        bot_id: Optional[str] = None, bot_scope: bool = False,
     ) -> List[Dict[str, Any]]:
         query = "SELECT * FROM proactive_routines WHERE 1=1"
         params: List[Any] = []
         if user_id:
             query += " AND (user_id = %s OR user_id = 'default_user')"
             params.append(user_id)
+        if bot_scope:
+            if bot_id:
+                query += " AND bot_id = %s"
+                params.append(bot_id)
+            else:
+                query += " AND bot_id IS NULL"
         if enabled_only:
             query += " AND enabled = 1"
         query += " ORDER BY created_at DESC"
@@ -1938,7 +1947,7 @@ class ProactiveEngine:
                         chat_store=self.chat_store,
                         active_interrupts=active_interrupts,
                         force_approval=bool(routine.get("require_approval")),
-                        bot_id=None,
+                        bot_id=routine.get("bot_id"),
                         thread_id=None,
                     ):
                         event_type = agent_event.get("type")
