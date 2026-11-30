@@ -1087,3 +1087,54 @@ def test_legacy_webhook_credentials_are_migrated(postgres_database):
     assert CredentialVault().decrypt_text(row["webhook_secret"]) == "legacy-raw-secret"
     assert store.get_routine_by_webhook("legacy-raw-token")["webhook_secret"] == "legacy-raw-secret"
 
+
+
+def test_durable_approval_can_be_resolved_after_process_restart(test_client, auth_headers, monkeypatch):
+    headers, user_id = auth_headers
+    monkeypatch.setenv("INTEGRATION_ENCRYPTION_KEY", generate_encryption_key())
+    approval_id = "appr-restart-endpoint"
+    server.chat_store.create_approval(
+        approval_id=approval_id,
+        user_id=user_id,
+        thread_id=None,
+        tool_name="create_issue",
+        action_summary="Create an issue",
+        risk_level="high",
+        details={
+            "routine_id": "routine-restart",
+            "run_id": "run-restart",
+            "background_run": True,
+        },
+    )
+    server.chat_store.save_execution_checkpoint(
+        approval_id=approval_id,
+        user_id=user_id,
+        routine_id="routine-restart",
+        run_id="run-restart",
+        payload={
+            "messages": [],
+            "pending_tool": {
+                "name": "create_issue",
+                "bound_name": "create_issue",
+                "tool_call_id": "call-restart",
+                "args": {"title": "Restart-safe issue"},
+            },
+        },
+    )
+
+    async def fake_resume(_approval_id):
+        return {"status": "queued"}
+
+    monkeypatch.setattr(server.proactive_engine, "resume_approval_checkpoint", fake_resume)
+    response = test_client.post(
+        f"/api/chat/interrupt/{approval_id}/resume",
+        json={"action": "approve"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["durable"] is True
+    assert response.json()["queued"] is True
+    assert server.chat_store.get_approval(approval_id)["status"] == "approved"
+    assert server.chat_store.get_execution_checkpoint(approval_id, user_id=user_id)["state"] == "approved"
+
