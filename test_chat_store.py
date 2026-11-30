@@ -145,6 +145,10 @@ class TestPostgresChatStore(unittest.TestCase):
 
     def test_restart_interrupts_ephemeral_approvals_but_preserves_durable_pending_ones(self):
         with patch.dict(os.environ, {"INTEGRATION_ENCRYPTION_KEY": generate_encryption_key()}):
+            from proactive_engine import ProactiveStore
+
+            proactive = ProactiveStore(self.test_database.database)
+            run_id = proactive.create_run("routine-3")
             self.store.create_approval(
                 approval_id="appr-durable-pending",
                 user_id="durable-user",
@@ -157,7 +161,7 @@ class TestPostgresChatStore(unittest.TestCase):
                 approval_id="appr-durable-pending",
                 user_id="durable-user",
                 routine_id="routine-3",
-                run_id="run-3",
+                run_id=run_id,
                 payload={"messages": [], "pending_tool": {"tool_call_id": "call-3"}},
             )
             self.store.create_approval(
@@ -172,6 +176,8 @@ class TestPostgresChatStore(unittest.TestCase):
             self.assertEqual(interrupted, 1)
             self.assertEqual(self.store.get_approval("appr-durable-pending")["status"], "pending")
             self.assertEqual(self.store.get_approval("appr-ephemeral")["status"], "interrupted")
+            expired = self.store.expire_stale_execution_checkpoints(ttl_seconds=60)
+            self.assertEqual(expired, 0)  # The pending durable checkpoint is still within its TTL.
 
     def test_persists_threads_messages_and_settings(self):
         thread = self.store.create_thread()

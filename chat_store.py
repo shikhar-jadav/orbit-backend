@@ -3187,10 +3187,12 @@ class PostgresChatStore:
             rows = connection.execute(
                 """
                 UPDATE agent_execution_checkpoints
-                SET state = 'expired', error = 'Approval expired before execution.', updated_at = %s
+                SET state = 'expired',
+                    error = 'Approval expired before execution.',
+                    updated_at = %s
                 WHERE state = 'waiting_approval'
                   AND created_at::timestamptz < now() - (%s * interval '1 second')
-                RETURNING approval_id
+                RETURNING approval_id, user_id, routine_id, run_id
                 """,
                 (now, safe_ttl),
             ).fetchall()
@@ -3204,6 +3206,38 @@ class PostgresChatStore:
                     """,
                     (decision, now, ids),
                 )
+                for row in rows:
+                    run_id = row.get("run_id")
+                    if not run_id:
+                        continue
+                    connection.execute(
+                        """
+                        UPDATE proactive_runs
+                        SET status = 'needs_attention',
+                            error = 'Approval expired before the action was executed.'
+                        WHERE id = %s AND status NOT IN ('completed', 'failed', 'needs_attention')
+                        """,
+                        (run_id,),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO proactive_run_messages (
+                            run_id, entry_type, status, title, content, details, created_at
+                        )
+                        SELECT %s, 'approval', 'expired', 'Approval expired',
+                            'The approval expired before the action was executed. Orbit did not run this action. Start a new run to try again.',
+                            %s::jsonb, %s
+                        WHERE EXISTS (
+                            SELECT 1 FROM proactive_runs WHERE id = %s
+                        )
+                        """,
+                        (
+                            run_id,
+                            json.dumps({"approval_id": row["approval_id"], "execution_state": "expired"}),
+                            now,
+                            run_id,
+                        ),
+                    )
         return len(ids)
 
     def recover_execution_checkpoints(self) -> Dict[str, Any]:
