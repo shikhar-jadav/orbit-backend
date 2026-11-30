@@ -176,8 +176,22 @@ class TestPostgresChatStore(unittest.TestCase):
             self.assertEqual(interrupted, 1)
             self.assertEqual(self.store.get_approval("appr-durable-pending")["status"], "pending")
             self.assertEqual(self.store.get_approval("appr-ephemeral")["status"], "interrupted")
+            with self.store._connection() as connection:
+                connection.execute(
+                    """
+                    UPDATE agent_execution_checkpoints
+                    SET created_at = (now() - interval '2 hours')::text
+                    WHERE approval_id = %s
+                    """,
+                    ("appr-durable-pending",),
+                )
             expired = self.store.expire_stale_execution_checkpoints(ttl_seconds=60)
-            self.assertEqual(expired, 0)  # The pending durable checkpoint is still within its TTL.
+            self.assertEqual(expired, 1)
+            self.assertEqual(self.store.get_approval("appr-durable-pending")["status"], "expired")
+            run = proactive.get_run(run_id)
+            self.assertEqual(run["status"], "needs_attention")
+            entries = proactive.list_run_messages(run_id)
+            self.assertTrue(any(entry["status"] == "expired" for entry in entries))
 
     def test_persists_threads_messages_and_settings(self):
         thread = self.store.create_thread()
