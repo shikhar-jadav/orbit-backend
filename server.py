@@ -2591,7 +2591,7 @@ class EventRoutineCreateRequest(BaseModel):
     channel_name: Optional[str] = Field(default=None, max_length=100)
     channel_id: Optional[str] = Field(default=None, max_length=100)
     bot_id: Optional[str] = Field(default=None, max_length=100)
-    require_approval: bool = True
+    require_approval: bool = False
 
 
 class EventRoutinePromptRequest(BaseModel):
