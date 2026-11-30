@@ -1777,7 +1777,7 @@ class ReActAgent:
                                 )
                                 if p_dec.blocked:
                                     tool_result = f"Action blocked: {p_dec.reason}"
-                                elif p_dec.requires_approval or force_approval:
+                                elif (p_dec.requires_approval or force_approval) and tool_id not in approval_bypass_tool_ids:
                                     approval = _start_action_approval(
                                         tool_name=tool_name,
                                         tool_args=tool_args,
@@ -1861,7 +1861,7 @@ class ReActAgent:
                                 )
                                 if p_dec.blocked:
                                     tool_result = f"Action blocked: {p_dec.reason}"
-                                elif p_dec.requires_approval or force_approval:
+                                elif (p_dec.requires_approval or force_approval) and tool_id not in approval_bypass_tool_ids:
                                     approval = _start_action_approval(
                                         tool_name=tool_name,
                                         tool_args=tool_args,
@@ -1972,7 +1972,7 @@ class ReActAgent:
                                 tool_result = mcp_precheck_error
                             elif p_dec.blocked:
                                 tool_result = f"Action blocked: {p_dec.reason}"
-                            elif p_dec.requires_approval or force_approval:
+                            elif (p_dec.requires_approval or force_approval) and tool_id not in approval_bypass_tool_ids:
                                 approval = _start_action_approval(
                                     tool_name=raw_mcp_name,
                                     tool_args=tool_args,

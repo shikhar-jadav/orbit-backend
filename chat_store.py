@@ -3131,7 +3131,7 @@ class PostgresChatStore:
                 "pending_tool_completed": True,
                 "pending_tool_result": str(tool_result),
             },
-            allowed_from=["waiting_approval", "approved", "resuming", "tool_executing"],
+            allowed_from=["waiting_approval", "approved", "rejected", "resuming", "tool_executing"],
         )
 
     def list_ready_execution_checkpoints(self, limit: int = 100) -> List[Dict[str, Any]]:
