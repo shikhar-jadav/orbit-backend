@@ -44,7 +44,7 @@ def test_custom_connector_credentials_are_encrypted_and_masked(postgres_database
     stored = row["headers_json"] + row["advanced_json"]
     assert "private-header-token" not in stored
     assert "private-oauth-secret" not in stored
-    assert "enc:v1:" in stored
+    assert "enc:v2:" in stored
 
     public = store.get_personal_connector(user_id, connector["id"])
     assert public["headers"][0]["has_value"] is True
@@ -124,7 +124,7 @@ def test_marketplace_password_fields_are_encrypted(postgres_database):
             "connector_vault-test-connector_config", user_id=user_id
         )
         assert "marketplace-private-token" not in raw
-        assert "enc:v1:" in raw
+        assert "enc:v2:" in raw
 
         status = marketplace.list_connectors_with_status(
             store, user_id=user_id

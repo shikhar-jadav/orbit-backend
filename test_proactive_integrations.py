@@ -36,7 +36,9 @@ def test_provider_account_secrets_are_not_returned_by_public_listing(postgres_da
     assert "refresh_token" not in public[0]
 
 
-def test_provider_account_storage_requires_a_key(postgres_database):
+def test_provider_account_storage_requires_a_key(postgres_database, monkeypatch):
+    monkeypatch.delenv("INTEGRATION_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("INTEGRATION_ENCRYPTION_KEY_VERSION", raising=False)
     store = ProviderIntegrationStore(postgres_database)
 
     try:
@@ -91,7 +93,7 @@ def test_provider_tokens_and_webhook_secrets_are_encrypted_at_rest(postgres_data
 def test_provider_store_rejects_an_invalid_encryption_key(postgres_database):
     try:
         ProviderIntegrationStore(postgres_database, encryption_key="invalid")
-    except (ValueError, TypeError):
+    except RuntimeError:
         pass
     else:
         raise AssertionError("Invalid encryption key was accepted.")

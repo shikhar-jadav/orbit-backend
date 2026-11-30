@@ -1,4 +1,5 @@
 import pytest
+from urllib.parse import parse_qs, urlparse
 import server
 from credential_vault import generate_encryption_key
 from fastapi.testclient import TestClient
@@ -509,7 +510,9 @@ def test_github_oauth_start_requires_config_and_uses_account_callback(
 
     assert response.status_code == 200
     auth_url = response.json()["auth_url"]
-    assert "scope=write%3Arepo_hook" in auth_url
+    scopes = set(parse_qs(urlparse(auth_url).query).get("scope", [""])[0].split())
+    assert "write:repo_hook" in scopes
+    assert "read:user" in scopes
     assert "redirect_uri=https%3A%2F%2Forbit.example.test%2Fapi%2Fintegrations%2Fgithub%2Foauth%2Fcallback" in auth_url
 
 
@@ -1084,7 +1087,11 @@ def test_legacy_webhook_credentials_are_migrated(postgres_database):
         ).fetchone()
     assert row["webhook_token"] != "legacy-raw-token"
     assert row["webhook_secret"] != "legacy-raw-secret"
-    assert CredentialVault().decrypt_text(row["webhook_secret"]) == "legacy-raw-secret"
+    assert CredentialVault().decrypt_text(
+        row["webhook_secret"],
+        user_id="legacy-webhook-user",
+        integration=f"webhook:{routine['id']}",
+    ) == "legacy-raw-secret"
     assert store.get_routine_by_webhook("legacy-raw-token")["webhook_secret"] == "legacy-raw-secret"
 
 
