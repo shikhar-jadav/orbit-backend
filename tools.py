@@ -560,7 +560,7 @@ def manage_routine(
             repository=repository.strip() if repository else None,
             channel_name=channel_name.strip().lstrip("#") if channel_name else None,
             bot_id=bot_id,
-            require_approval=True,
+            require_approval=False,
         )
 
         async def _call_create_event():
