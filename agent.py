@@ -750,6 +750,22 @@ class ReActAgent:
         )
         memory_user_id = exec_ctx.memory_namespace
         capability_config = bot_runtime.capabilities if bot_runtime else {}
+        custom_approval_rules: List[Dict[str, Any]] = []
+        if chat_store is not None and target_user_id:
+            try:
+                raw_rules = await asyncio.to_thread(
+                    chat_store.get_setting, "security_custom_approval_rules", "[]", target_user_id
+                )
+                parsed_rules = json.loads(raw_rules or "[]")
+                if isinstance(parsed_rules, list):
+                    custom_approval_rules = [
+                        item for item in parsed_rules[:20]
+                        if isinstance(item, dict)
+                        and str(item.get("effect") or "").lower() in {"allow", "ask", "ask_first"}
+                        and isinstance(item.get("description"), str)
+                    ]
+            except Exception as rule_error:
+                print(f"[agent] Custom approval rules unavailable; using safe defaults: {rule_error}")
         bot_scoped = bot_runtime is not None
         runtime_context: List[str] = []
         with activate_execution_context(exec_ctx):
@@ -1591,6 +1607,7 @@ class ReActAgent:
                                     approved_tools=approved_tools,
                                     bot_tool_permissions=bot_tool_permissions,
                                     routine_tool_permissions=routine_tool_permissions,
+                                custom_rules=custom_approval_rules,
                                 )
                                 if p_dec.blocked:
                                     tool_result = f"Action blocked: {p_dec.reason}"
