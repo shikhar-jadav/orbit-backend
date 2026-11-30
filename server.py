@@ -3251,12 +3251,58 @@ async def list_routine_events_endpoint(
     return {"events": proactive_store.list_routine_events(routine_id)}
 
 
+@app.get("/api/bots/{bot_id}/routines")
+async def list_bot_routines_endpoint(
+    bot_id: str,
+    filter_status: str = "all",
+    current_user: Dict[str, Any] = Depends(require_user),
+):
+    user_id = str(current_user["user_id"])
+    if bot_store is None or not bot_store.get_bot(user_id, bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found.")
+    enabled_only = filter_status.lower() == "active"
+    routines = proactive_store.list_routines(
+        user_id=user_id, enabled_only=enabled_only, bot_id=bot_id, bot_scope=True
+    )
+    return {"routines": routines}
+
+
+@app.post("/api/bots/{bot_id}/routines", status_code=201)
+async def create_bot_routine_endpoint(
+    bot_id: str,
+    body: RoutineCreateRequest,
+    current_user: Dict[str, Any] = Depends(require_user),
+):
+    user_id = str(current_user["user_id"])
+    if bot_store is None or not bot_store.get_bot(user_id, bot_id):
+        raise HTTPException(status_code=404, detail="Bot not found.")
+    try:
+        return _create_scheduled_routine(
+            user_id=user_id,
+            bot_id=bot_id,
+            name=body.name,
+            action_prompt=body.action_prompt,
+            schedule=body.schedule,
+            schedule_timezone=body.schedule_timezone,
+            trigger_type=body.trigger_type,
+            routine_type=body.routine_type,
+            target_thread_id=body.target_thread_id,
+            require_approval=bool(body.require_approval),
+            trigger_definition=body.trigger_definition,
+            execution_definition=body.execution_definition,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/routines", status_code=201)
 @app.post("/api/routines", status_code=201)
 async def create_routine_endpoint(
     body: RoutineCreateRequest,
     current_user: Dict[str, Any] = Depends(require_user),
 ):
+    if body.bot_id and (bot_store is None or not bot_store.get_bot(str(current_user["user_id"]), body.bot_id)):
+        raise HTTPException(status_code=404, detail="Bot not found.")
     try:
         return _create_scheduled_routine(
             user_id=current_user["user_id"],
