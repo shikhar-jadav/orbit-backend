@@ -1807,6 +1807,19 @@ class ProactiveEngine:
             )
             return {"status": "failed", "error": "The checkpoint is missing its owning routine or run."}
         run = self.store.get_run(run_id) or {}
+        if run.get("status") == "completed":
+            self.chat_store.update_execution_checkpoint(
+                approval_id, state="completed", user_id=str(checkpoint.get("user_id") or "")
+            )
+            return {"status": "completed", "run_id": run_id, "reason": "The routine run had already completed."}
+        if run.get("status") in {"failed", "needs_attention"}:
+            self.chat_store.update_execution_checkpoint(
+                approval_id,
+                state="failed",
+                user_id=str(checkpoint.get("user_id") or ""),
+                error="The owning routine run is already in a terminal state.",
+            )
+            return {"status": "failed", "run_id": run_id, "reason": "The owning routine run is already in a terminal state."}
         return await self.execute_routine_isolated(
             routine_id,
             trigger_source=str(run.get("trigger_source") or "schedule"),
@@ -2218,13 +2231,8 @@ class ProactiveEngine:
                 result_summary=summary_output,
                 completed_at=completed_iso,
             )
-            if _resume_checkpoint and self.chat_store:
-                self.chat_store.update_execution_checkpoint(
-                    str(_resume_checkpoint.get("approval_id") or ""),
-                    state="completed",
-                    user_id=user_id,
-                    allowed_from=["resuming", "tool_completed", "approved", "rejected"],
-                )
+            if self.chat_store:
+                self.chat_store.finish_execution_checkpoints_for_run(run_id, state="completed")
             self._record_run_message(
                 run_id,
                 entry_type="assistant",
@@ -2325,13 +2333,11 @@ class ProactiveEngine:
                 error=error_str,
                 completed_at=completed_iso,
             )
-            if _resume_checkpoint and self.chat_store:
-                self.chat_store.update_execution_checkpoint(
-                    str(_resume_checkpoint.get("approval_id") or ""),
+            if self.chat_store:
+                self.chat_store.finish_execution_checkpoints_for_run(
+                    run_id,
                     state="failed",
-                    user_id=user_id,
                     error=error_str[:1000],
-                    allowed_from=["resuming", "tool_completed", "approved", "rejected"],
                 )
             self._record_run_message(
                 run_id,
