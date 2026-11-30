@@ -243,6 +243,34 @@ def parse_action_approval(
     return True, persistent_allow, session_allow
 
 
+def _rule_matches_action(rule_text: str, action_text: str) -> bool:
+    """Conservative keyword matcher for user-authored approval rules.
+
+    Rules are never interpreted as executable instructions. At least two
+    distinctive terms must match, or a single explicit tool identifier.
+    """
+    stop = {
+        "always", "allow", "ask", "first", "before", "after", "when", "for",
+        "the", "a", "an", "to", "from", "with", "on", "in", "of", "and",
+        "or", "my", "me", "this", "that", "every", "all", "any", "please",
+        "must", "should", "only", "need", "needs", "approval", "approve",
+        "action", "actions", "tool", "tools", "use", "using", "do", "not",
+    }
+    def terms(value: str) -> set[str]:
+        words = re.findall(r"[a-z0-9_]{3,}", (value or "").lower())
+        return {word.rstrip("s") for word in words if word not in stop}
+    rule_terms = terms(rule_text)
+    action_terms = terms(action_text)
+    if not rule_terms or not action_terms:
+        return False
+    if any(re.fullmatch(r"[a-z][a-z0-9_]{2,}", t) and "_" in t for t in rule_terms):
+        explicit = rule_terms & action_terms
+        if explicit:
+            return True
+    overlap = rule_terms & action_terms
+    return len(overlap) >= 2 and len(overlap) / max(1, len(rule_terms)) >= 0.5
+
+
 def evaluate_policy(
     tool_name: str,
     tool_args: Any,
@@ -251,6 +279,7 @@ def evaluate_policy(
     user_policy: Optional[Dict[str, Any]] = None,
     bot_tool_permissions: Optional[Dict[str, str]] = None,
     routine_tool_permissions: Optional[Dict[str, str]] = None,
+    custom_rules: Optional[List[Dict[str, Any]]] = None,
 ) -> PolicyDecision:
     """Evaluate an action before execution. Critical actions always need fresh approval."""
     approved_tools = approved_tools or set()
@@ -307,6 +336,27 @@ def evaluate_policy(
         "risk_level": risk_level,
         "args": redact_sensitive_data(tool_args if isinstance(tool_args, dict) else {}),
     }
+
+    action_context = " ".join([
+        tool_name, raw_mcp_name, conn_name, action_summary,
+        json.dumps(redact_sensitive_data(tool_args if isinstance(tool_args, dict) else {}), ensure_ascii=False, default=str),
+    ])
+    matched_rules = [
+        rule for rule in (custom_rules or [])
+        if isinstance(rule, dict)
+        and isinstance(rule.get("description"), str)
+        and _rule_matches_action(rule["description"], action_context)
+    ]
+    # Ask First always wins over Allow, including a low-risk default.
+    custom_ask = any(str(rule.get("effect") or "").lower() in {"ask", "ask_first", "approval"} for rule in matched_rules)
+    custom_allow = any(str(rule.get("effect") or "").lower() == "allow" for rule in matched_rules)
+
+    if custom_ask:
+        configured_perm = "approval"
+        policy_rule = "Matched a Custom Rule: Ask First."
+    elif custom_allow and configured_perm not in {"block", "approval"}:
+        configured_perm = "allow"
+        policy_rule = "Matched a Custom Rule: Allow."
 
     if configured_perm == "block":
         return PolicyDecision(
