@@ -48,6 +48,7 @@ def _start_action_approval(
     active_interrupt_owners: Optional[Dict[str, str]],
     connector_id: Optional[str] = None,
     connector_name: Optional[str] = None,
+    approval_context: Optional[Dict[str, Any]] = None,
 ) -> Optional[tuple[str, asyncio.Future, list[dict[str, Any]]]]:
     """Create a durable, owner-bound approval and return the events to stream."""
     if not target_user_id or chat_store is None or active_interrupts is None or active_interrupt_owners is None:
@@ -63,7 +64,7 @@ def _start_action_approval(
             connector_id=connector_id,
             action_summary=decision.action_summary,
             risk_level=decision.risk_level,
-            details=decision.details,
+            details={**(decision.details or {}), **(approval_context or {})},
         )
     except Exception as exc:
         print(f"[agent] Approval persistence failed; blocking action: {exc}")
@@ -106,9 +107,10 @@ async def _await_action_approval(
     tool_id: str,
     active_interrupts: Dict[str, Any],
     active_interrupt_owners: Optional[Dict[str, str]],
+    timeout_seconds: float = 300.0,
 ) -> Dict[str, Any]:
     try:
-        return await asyncio.wait_for(asyncio.shield(future), timeout=300.0)
+        return await asyncio.wait_for(asyncio.shield(future), timeout=max(1.0, float(timeout_seconds)))
     except asyncio.TimeoutError:
         return {"action": "decline", "reason": "Approval timed out after 5 minutes."}
     except Exception as exc:
@@ -700,6 +702,8 @@ class ReActAgent:
         active_interrupts: Optional[Dict[str, Any]] = None,
         active_interrupt_owners: Optional[Dict[str, str]] = None,
         force_approval: bool = False,
+        approval_timeout_seconds: float = 300.0,
+        approval_context: Optional[Dict[str, Any]] = None,
         bot_id: Optional[str] = None,
         bot_name: Optional[str] = None,
         bot_description: Optional[str] = None,
@@ -1584,6 +1588,7 @@ class ReActAgent:
                                     tool_name=tool_name,
                                     tool_args=tool_args,
                                     approved_tools=approved_tools,
+                                    bot_tool_permissions=bot_tool_permissions,
                                 )
                                 if p_dec.blocked:
                                     tool_result = f"Action blocked: {p_dec.reason}"
@@ -1597,6 +1602,7 @@ class ReActAgent:
                                         chat_store=chat_store,
                                         active_interrupts=active_interrupts,
                                         active_interrupt_owners=active_interrupt_owners,
+                                        approval_context=approval_context,
                                     )
                                     if approval is None:
                                         tool_result = "Blocked: explicit approval is required, but a secure approval session is unavailable. Retry from the Orbit chat."
@@ -1605,7 +1611,8 @@ class ReActAgent:
                                         for approval_event in approval_events:
                                             yield approval_event
                                         user_decision = await _await_action_approval(
-                                            request_id, future, tool_id, active_interrupts, active_interrupt_owners
+                                            request_id, future, tool_id, active_interrupts, active_interrupt_owners,
+                                            timeout_seconds=approval_timeout_seconds,
                                         )
                                         is_approved, _, session_allow = policy_engine.parse_action_approval(
                                             user_decision, p_dec.risk_level
@@ -1654,6 +1661,7 @@ class ReActAgent:
                                     tool_name=tool_name,
                                     tool_args=tool_args,
                                     approved_tools=approved_tools,
+                                    bot_tool_permissions=bot_tool_permissions,
                                 )
                                 if p_dec.blocked:
                                     tool_result = f"Action blocked: {p_dec.reason}"
@@ -1667,6 +1675,7 @@ class ReActAgent:
                                         chat_store=chat_store,
                                         active_interrupts=active_interrupts,
                                         active_interrupt_owners=active_interrupt_owners,
+                                        approval_context=approval_context,
                                     )
                                     if approval is None:
                                         tool_result = "Blocked: this action requires explicit approval, but a secure approval session is unavailable."
@@ -1675,7 +1684,8 @@ class ReActAgent:
                                         for approval_event in approval_events:
                                             yield approval_event
                                         user_decision = await _await_action_approval(
-                                            request_id, future, tool_id, active_interrupts, active_interrupt_owners
+                                            request_id, future, tool_id, active_interrupts, active_interrupt_owners,
+                                            timeout_seconds=approval_timeout_seconds,
                                         )
                                         is_approved, _, session_allow = policy_engine.parse_action_approval(
                                             user_decision, p_dec.risk_level
@@ -1757,6 +1767,7 @@ class ReActAgent:
                                     "tool_permissions": live_perms,
                                 },
                                 approved_tools=approved_tools,
+                                bot_tool_permissions=bot_tool_permissions,
                             )
 
                             if mcp_precheck_error:
@@ -1773,6 +1784,7 @@ class ReActAgent:
                                     chat_store=chat_store,
                                     active_interrupts=active_interrupts,
                                     active_interrupt_owners=active_interrupt_owners,
+                                    approval_context=approval_context,
                                     connector_id=conn.get("id"),
                                     connector_name=conn.get("name"),
                                 )
@@ -1783,7 +1795,8 @@ class ReActAgent:
                                     for approval_event in approval_events:
                                         yield approval_event
                                     user_decision = await _await_action_approval(
-                                        request_id, future, tool_id, active_interrupts, active_interrupt_owners
+                                        request_id, future, tool_id, active_interrupts, active_interrupt_owners,
+                                        timeout_seconds=approval_timeout_seconds,
                                     )
                                     is_approved, always_allow, session_allow = policy_engine.parse_action_approval(
                                         user_decision, p_dec.risk_level
