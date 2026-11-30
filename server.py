@@ -524,6 +524,7 @@ async def lifespan(app_instance: FastAPI):
         try:
             async_connection_kwargs = {
                 "autocommit": True,
+                "prepare_threshold": 0,
                 "row_factory": dict_row,
             }
             if database.connection_options:
