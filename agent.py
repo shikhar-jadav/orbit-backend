@@ -704,6 +704,7 @@ class ReActAgent:
         force_approval: bool = False,
         approval_timeout_seconds: float = 300.0,
         approval_context: Optional[Dict[str, Any]] = None,
+        routine_tool_permissions: Optional[Dict[str, str]] = None,
         bot_id: Optional[str] = None,
         bot_name: Optional[str] = None,
         bot_description: Optional[str] = None,
@@ -1589,6 +1590,7 @@ class ReActAgent:
                                     tool_args=tool_args,
                                     approved_tools=approved_tools,
                                     bot_tool_permissions=bot_tool_permissions,
+                                    routine_tool_permissions=routine_tool_permissions,
                                 )
                                 if p_dec.blocked:
                                     tool_result = f"Action blocked: {p_dec.reason}"
@@ -1662,6 +1664,7 @@ class ReActAgent:
                                     tool_args=tool_args,
                                     approved_tools=approved_tools,
                                     bot_tool_permissions=bot_tool_permissions,
+                                    routine_tool_permissions=routine_tool_permissions,
                                 )
                                 if p_dec.blocked:
                                     tool_result = f"Action blocked: {p_dec.reason}"
@@ -1768,6 +1771,7 @@ class ReActAgent:
                                 },
                                 approved_tools=approved_tools,
                                 bot_tool_permissions=bot_tool_permissions,
+                                    routine_tool_permissions=routine_tool_permissions,
                             )
 
                             if mcp_precheck_error:
