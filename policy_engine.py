@@ -259,7 +259,22 @@ def _rule_matches_action(rule_text: str, action_text: str) -> bool:
     }
     def terms(value: str) -> set[str]:
         words = re.findall(r"[a-z0-9_]{3,}", (value or "").lower())
-        return {word.rstrip("s") for word in words if word not in stop}
+        normalized = set()
+        aliases = {
+            "sending": "send", "sent": "send", "emails": "email",
+            "reading": "read", "lookups": "lookup", "looking": "look",
+            "creating": "create", "created": "create", "writing": "write",
+            "written": "write", "deleting": "delete", "deleted": "delete",
+            "publishing": "publish", "published": "publish",
+            "updating": "update", "updated": "update",
+            "searching": "search", "searched": "search",
+            "issues": "issue", "repositories": "repository", "repos": "repo",
+        }
+        for word in words:
+            if word in stop:
+                continue
+            normalized.add(aliases.get(word, word.rstrip("s")))
+        return normalized
     rule_terms = terms(rule_text)
     action_terms = terms(action_text)
     if not rule_terms or not action_terms:
