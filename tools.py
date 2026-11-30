@@ -470,12 +470,13 @@ def manage_routine(
        Provide routine_id to toggle or trigger a test execution.
     """
     from datetime import datetime, timezone
-    from memory_store import active_user_id_var
+    from memory_store import active_user_id_var, active_bot_id_var
     from workspace import active_thread_id_var
     from proactive_engine import format_display_time
     import croniter
 
     user_id = active_user_id_var.get() or "default_user"
+    bot_id = active_bot_id_var.get()
     store = _get_proactive_store()
 
     # Intelligent action routing: if action in {"create", "schedule"} but source is provided, treat as event trigger registration
@@ -554,6 +555,8 @@ def manage_routine(
             filters=filters,
             repository=repository.strip() if repository else None,
             channel_name=channel_name.strip().lstrip("#") if channel_name else None,
+            bot_id=bot_id,
+            require_approval=True,
         )
 
         async def _call_create_event():
@@ -624,6 +627,7 @@ def manage_routine(
                 one_shot=True,
                 next_run_at=next_run,
                 target_thread_id=active_thread_id_var.get(),
+                bot_id=bot_id,
             )
             return (
                 f"Reminder scheduled: '{routine['name']}'\n"
@@ -651,6 +655,7 @@ def manage_routine(
             next_run_at=next_iso,
             target_thread_id=active_thread_id_var.get(),
             require_approval=require_approval_for_writes,
+            bot_id=bot_id,
         )
         return (
             f"Recurring routine created: '{routine['name']}'\n"
@@ -664,7 +669,7 @@ def manage_routine(
         clean_filter = filter_status.strip().lower()
         if clean_filter not in {"all", "active", "paused"}:
             return "Error: filter_status must be 'all', 'active', or 'paused'."
-        routines = store.list_routines(user_id=user_id)
+        routines = store.list_routines(user_id=user_id, bot_id=bot_id, bot_scope=True)
         filtered = [
             routine for routine in routines
             if clean_filter == "all"
@@ -705,7 +710,7 @@ def manage_routine(
     if action == "delete" and routine_id.strip().lower() in {
         "all", "all_routines", "*", "everything"
     }:
-        all_routines = store.list_routines(user_id=user_id)
+        all_routines = store.list_routines(user_id=user_id, bot_id=bot_id, bot_scope=True)
         for r in all_routines:
             try:
                 import server
@@ -718,8 +723,8 @@ def manage_routine(
         return f"Successfully deleted all {count} scheduled routine(s) / reminder(s)."
 
     routine = _find_routine_by_id_or_keyword(store, user_id, routine_id)
-    if not routine:
-        return f"Routine matching '{routine_id}' was not found."
+    if not routine or routine.get("bot_id") != bot_id:
+        return f"Routine matching '{routine_id}' was not found in this assistant's automations."
 
     if action == "pause":
         store.update_routine(routine["id"], enabled=False)
