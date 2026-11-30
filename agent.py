@@ -1283,21 +1283,33 @@ class ReActAgent:
             )
 
             seeded_gathered = None
+            seeded_message_already_present = False
             if resume_payload:
                 restored_messages = messages_from_dict(resume_payload.get("messages") or [])
-                if not restored_messages or not isinstance(restored_messages[-1], AIMessage):
-                    raise RuntimeError("Saved approval checkpoint does not contain the original assistant tool-call message.")
-                seeded_gathered = restored_messages.pop()
-                if not getattr(seeded_gathered, "tool_calls", None):
-                    raise RuntimeError("Saved approval checkpoint is missing its pending tool calls.")
-                matching_call = next(
-                    (item for item in seeded_gathered.tool_calls if str(item.get("id") or "") == resume_pending_tool_id),
-                    None,
-                )
-                if not matching_call:
-                    raise RuntimeError("Saved approval checkpoint tool-call ID does not match the original assistant message.")
+                if not restored_messages:
+                    raise RuntimeError("Saved approval checkpoint has no original agent messages.")
+                # A tool-call message may already be followed by ToolMessages for
+                # earlier calls in the same batch. Find the original assistant
+                # message by its persisted tool_call_id instead of assuming it is
+                # the final item in the serialized transcript.
+                matching_message = None
+                matching_call = None
+                for saved_message in restored_messages:
+                    if not isinstance(saved_message, AIMessage):
+                        continue
+                    for saved_call in getattr(saved_message, "tool_calls", None) or []:
+                        if str(saved_call.get("id") or "") == resume_pending_tool_id:
+                            matching_message = saved_message
+                            matching_call = saved_call
+                            break
+                    if matching_message is not None:
+                        break
+                if matching_message is None or matching_call is None:
+                    raise RuntimeError("Saved approval checkpoint tool-call ID does not match an original assistant message.")
                 if str(matching_call.get("name") or "") != str(resume_pending_tool.get("bound_name") or resume_pending_tool.get("name") or ""):
                     raise RuntimeError("Saved approval checkpoint tool name no longer matches the original assistant message.")
+                seeded_gathered = matching_message
+                seeded_message_already_present = True
                 messages = restored_messages
 
             max_attempts = self.provider_manager.get_provider_count() if (self.enable_failover and target_provider_index is None) else 1
@@ -1490,7 +1502,12 @@ class ReActAgent:
 
                 # 3. Check for Tool Calls
                 if hasattr(gathered, "tool_calls") and gathered.tool_calls:
-                    messages.append(gathered)
+                    if seeded_message_already_present:
+                        # The original assistant message is already in the restored
+                        # transcript. Re-appending it would duplicate its tool calls.
+                        seeded_message_already_present = False
+                    else:
+                        messages.append(gathered)
 
                     for tc in gathered.tool_calls:
                         tool_name = tc.get("name")
