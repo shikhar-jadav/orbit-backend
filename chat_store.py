@@ -2905,7 +2905,7 @@ class PostgresChatStore:
     # --------------------------------------------------------------------------
 
     def interrupt_pending_approvals(self) -> int:
-        """Fail closed on approvals whose live stream was lost during a restart."""
+        """Interrupt ephemeral chat approvals, but preserve durable routine approvals."""
         now = _utc_now()
         decision_json = json.dumps(
             {"reason": "Orbit restarted before this approval was completed. Retry the action from chat."},
@@ -2914,13 +2914,330 @@ class PostgresChatStore:
         with self._connection() as connection:
             cursor = connection.execute(
                 """
-                UPDATE approvals
+                UPDATE approvals AS a
                 SET status = 'interrupted', decision_json = %s, resolved_at = %s
-                WHERE status = 'pending'
+                WHERE a.status = 'pending'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agent_execution_checkpoints AS c
+                      WHERE c.approval_id = a.id
+                        AND c.state = 'waiting_approval'
+                  )
                 """,
                 (decision_json, now),
             )
         return int(cursor.rowcount or 0)
+
+    def save_execution_checkpoint(
+        self,
+        approval_id: str,
+        user_id: str,
+        payload: Dict[str, Any],
+        *,
+        routine_id: Optional[str] = None,
+        run_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Persist an encrypted snapshot of the original agent turn at an approval gate."""
+        checkpoint_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+        ciphertext = self.credential_vault.encrypt_text(
+            checkpoint_json,
+            user_id=str(user_id),
+            integration=f"approval-checkpoint:{approval_id}",
+        )
+        now = _utc_now()
+        with self._connection() as connection:
+            # A newer checkpoint for the same run supersedes the previously completed tool gate.
+            if run_id:
+                connection.execute(
+                    """
+                    UPDATE agent_execution_checkpoints
+                    SET state = 'superseded', updated_at = %s
+                    WHERE run_id = %s AND state = 'tool_completed'
+                    """,
+                    (now, run_id),
+                )
+            connection.execute(
+                """
+                INSERT INTO agent_execution_checkpoints (
+                    approval_id, user_id, routine_id, run_id, state,
+                    payload_ciphertext, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, 'waiting_approval', %s, %s, %s)
+                ON CONFLICT (approval_id) DO UPDATE
+                SET user_id = EXCLUDED.user_id,
+                    routine_id = EXCLUDED.routine_id,
+                    run_id = EXCLUDED.run_id,
+                    state = 'waiting_approval',
+                    payload_ciphertext = EXCLUDED.payload_ciphertext,
+                    error = NULL,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (approval_id, user_id, routine_id, run_id, ciphertext, now, now),
+            )
+        return {
+            "approval_id": approval_id,
+            "user_id": user_id,
+            "routine_id": routine_id,
+            "run_id": run_id,
+            "state": "waiting_approval",
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    def get_execution_checkpoint(
+        self,
+        approval_id: str,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Load and decrypt an approval checkpoint for its owner."""
+        with self._connection() as connection:
+            if user_id is None:
+                row = connection.execute(
+                    "SELECT * FROM agent_execution_checkpoints WHERE approval_id = %s",
+                    (approval_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    SELECT * FROM agent_execution_checkpoints
+                    WHERE approval_id = %s AND user_id = %s
+                    """,
+                    (approval_id, user_id),
+                ).fetchone()
+        if not row:
+            return None
+        raw_payload = self.credential_vault.decrypt_text(
+            row["payload_ciphertext"],
+            user_id=str(row["user_id"]),
+            integration=f"approval-checkpoint:{approval_id}",
+        )
+        return {
+            "approval_id": row["approval_id"],
+            "user_id": row["user_id"],
+            "routine_id": row["routine_id"],
+            "run_id": row["run_id"],
+            "state": row["state"],
+            "payload": json.loads(raw_payload),
+            "error": row.get("error"),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def update_execution_checkpoint(
+        self,
+        approval_id: str,
+        *,
+        state: str,
+        user_id: Optional[str] = None,
+        payload_updates: Optional[Dict[str, Any]] = None,
+        error: Optional[str] = None,
+        allowed_from: Optional[List[str]] = None,
+    ) -> bool:
+        """Atomically update checkpoint state and its encrypted payload."""
+        with self._connection() as connection:
+            if user_id is None:
+                row = connection.execute(
+                    "SELECT user_id, payload_ciphertext, state FROM agent_execution_checkpoints WHERE approval_id = %s FOR UPDATE",
+                    (approval_id,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    SELECT user_id, payload_ciphertext, state
+                    FROM agent_execution_checkpoints
+                    WHERE approval_id = %s AND user_id = %s
+                    FOR UPDATE
+                    """,
+                    (approval_id, user_id),
+                ).fetchone()
+            if not row:
+                return False
+            if allowed_from and row["state"] not in allowed_from:
+                return False
+            raw_payload = self.credential_vault.decrypt_text(
+                row["payload_ciphertext"],
+                user_id=str(row["user_id"]),
+                integration=f"approval-checkpoint:{approval_id}",
+            )
+            payload = json.loads(raw_payload)
+            if payload_updates:
+                payload.update(payload_updates)
+            ciphertext = self.credential_vault.encrypt_text(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str),
+                user_id=str(row["user_id"]),
+                integration=f"approval-checkpoint:{approval_id}",
+            )
+            connection.execute(
+                """
+                UPDATE agent_execution_checkpoints
+                SET state = %s, payload_ciphertext = %s, error = %s, updated_at = %s
+                WHERE approval_id = %s
+                """,
+                (state, ciphertext, error, _utc_now(), approval_id),
+            )
+        return True
+
+    def claim_execution_checkpoint(
+        self,
+        approval_id: str,
+        user_id: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Claim one resumable checkpoint; concurrent workers cannot resume it twice."""
+        with self._connection() as connection:
+            if user_id is None:
+                row = connection.execute(
+                    """
+                    UPDATE agent_execution_checkpoints
+                    SET state = 'resuming', updated_at = %s
+                    WHERE approval_id = %s
+                      AND state IN ('approved', 'rejected', 'tool_completed')
+                    RETURNING approval_id
+                    """,
+                    (_utc_now(), approval_id),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """
+                    UPDATE agent_execution_checkpoints
+                    SET state = 'resuming', updated_at = %s
+                    WHERE approval_id = %s AND user_id = %s
+                      AND state IN ('approved', 'rejected', 'tool_completed')
+                    RETURNING approval_id
+                    """,
+                    (_utc_now(), approval_id, user_id),
+                ).fetchone()
+        return self.get_execution_checkpoint(approval_id, user_id) if row else None
+
+    def mark_execution_checkpoint_tool_started(
+        self, approval_id: str, user_id: Optional[str] = None
+    ) -> bool:
+        return self.update_execution_checkpoint(
+            approval_id,
+            state="tool_executing",
+            user_id=user_id,
+            payload_updates={"pending_tool_started": True},
+            allowed_from=["approved", "resuming"],
+        )
+
+    def complete_execution_checkpoint_tool(
+        self,
+        approval_id: str,
+        tool_result: str,
+        user_id: Optional[str] = None,
+    ) -> bool:
+        return self.update_execution_checkpoint(
+            approval_id,
+            state="tool_completed",
+            user_id=user_id,
+            payload_updates={
+                "pending_tool_completed": True,
+                "pending_tool_result": str(tool_result),
+            },
+            allowed_from=["waiting_approval", "approved", "resuming", "tool_executing"],
+        )
+
+    def list_ready_execution_checkpoints(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT approval_id, user_id
+                FROM agent_execution_checkpoints
+                WHERE state IN ('approved', 'rejected', 'tool_completed')
+                ORDER BY updated_at ASC
+                LIMIT %s
+                """,
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+        ready = []
+        for row in rows:
+            item = self.get_execution_checkpoint(row["approval_id"], row["user_id"])
+            if item:
+                ready.append(item)
+        return ready
+
+    def expire_stale_execution_checkpoints(self, ttl_seconds: int = 1800) -> int:
+        """Expire background approvals after 30 minutes without executing their action."""
+        safe_ttl = max(60, min(int(ttl_seconds), 86400))
+        now = _utc_now()
+        decision = json.dumps(
+            {"action": "expired", "reason": "Background approval expired after 30 minutes."},
+            ensure_ascii=False,
+        )
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                UPDATE agent_execution_checkpoints
+                SET state = 'expired', error = 'Approval expired before execution.', updated_at = %s
+                WHERE state = 'waiting_approval'
+                  AND created_at::timestamptz < now() - (%s * interval '1 second')
+                RETURNING approval_id
+                """,
+                (now, safe_ttl),
+            ).fetchall()
+            ids = [row["approval_id"] for row in rows]
+            if ids:
+                connection.execute(
+                    """
+                    UPDATE approvals
+                    SET status = 'expired', decision_json = %s, resolved_at = %s
+                    WHERE id = ANY(%s) AND status = 'pending'
+                    """,
+                    (decision, now, ids),
+                )
+        return len(ids)
+
+    def recover_execution_checkpoints(self) -> Dict[str, Any]:
+        """Requeue safe checkpoints and quarantine actions interrupted mid-side-effect."""
+        now = _utc_now()
+        uncertain_ids: List[str] = []
+        with self._connection() as connection:
+            uncertain = connection.execute(
+                """
+                UPDATE agent_execution_checkpoints
+                SET state = 'outcome_uncertain',
+                    error = 'The process stopped while the external tool call was in progress. Orbit did not replay it.',
+                    updated_at = %s
+                WHERE state = 'tool_executing'
+                RETURNING approval_id
+                """,
+                (now,),
+            ).fetchall()
+            uncertain_ids = [row["approval_id"] for row in uncertain]
+            if uncertain_ids:
+                connection.execute(
+                    """
+                    UPDATE approvals
+                    SET status = 'execution_uncertain',
+                        decision_json = %s, resolved_at = %s
+                    WHERE id = ANY(%s)
+                    """,
+                    (
+                        json.dumps({"reason": "The action may have completed before the process stopped. It was not replayed."}),
+                        now,
+                        uncertain_ids,
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE agent_execution_checkpoints AS c
+                SET state = CASE WHEN a.status = 'rejected' THEN 'rejected' ELSE 'approved' END,
+                    updated_at = %s
+                FROM approvals AS a
+                WHERE c.approval_id = a.id AND c.state = 'resuming'
+                  AND a.status IN ('approved', 'rejected')
+                """,
+                (now,),
+            )
+            uncertain_rows = connection.execute(
+                """
+                SELECT approval_id, user_id, routine_id, run_id
+                FROM agent_execution_checkpoints
+                WHERE approval_id = ANY(%s)
+                """,
+                (uncertain_ids or ["__none__"],),
+            ).fetchall()
+        return {
+            "resumable": len(self.list_ready_execution_checkpoints()),
+            "uncertain": [dict(row) for row in uncertain_rows],
+        }
 
     def create_approval(
         self,
