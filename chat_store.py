@@ -3153,6 +3153,28 @@ class PostgresChatStore:
                 ready.append(item)
         return ready
 
+    def finish_execution_checkpoints_for_run(
+        self,
+        run_id: str,
+        *,
+        state: str = "completed",
+        error: Optional[str] = None,
+    ) -> int:
+        """Close all safe checkpoints after their owning routine reaches a terminal state."""
+        if state not in {"completed", "failed"}:
+            raise ValueError("Execution checkpoints can only be completed or failed.")
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE agent_execution_checkpoints
+                SET state = %s, error = %s, updated_at = %s
+                WHERE run_id = %s
+                  AND state IN ('approved', 'rejected', 'resuming', 'tool_completed', 'superseded')
+                """,
+                (state, error, _utc_now(), run_id),
+            )
+        return int(cursor.rowcount or 0)
+
     def expire_stale_execution_checkpoints(self, ttl_seconds: int = 1800) -> int:
         """Expire background approvals after 30 minutes without executing their action."""
         safe_ttl = max(60, min(int(ttl_seconds), 86400))
