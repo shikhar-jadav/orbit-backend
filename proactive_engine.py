@@ -1990,7 +1990,6 @@ class ProactiveEngine:
                                 title="Model selected",
                                 content=f"{provider_name}" + (f" · {model_name}" if model_name else ""),
                             )
-                        elif event_type == "tool_start":
                             tool_name = str(event_data.get("tool") or "Tool")
                             self._record_run_message(
                                 run_id,
