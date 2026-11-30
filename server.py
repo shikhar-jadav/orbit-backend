@@ -7168,9 +7168,44 @@ async def resume_chat_interrupt_endpoint(
     if explicit_approve and not explicit_decline and payload.always_allow and approval and approval.get("risk_level") != "critical":
         approval_details = approval.get("details") or {}
         approval_bot_id = approval_details.get("bot_id")
-        # Bot-scoped approvals persist on that Bot only. Never weaken the
-        # account-wide connector policy as a side effect of a Bot decision.
-        if payload.connector_id and payload.tool_name and not approval_bot_id:
+        approval_routine_id = approval_details.get("routine_id")
+        permission_key = (
+            f"{payload.connector_id}:{payload.tool_name}"
+            if payload.connector_id
+            else f"builtin:{payload.tool_name}"
+        ) if payload.tool_name else None
+
+        # A routine-originated approval is scoped to that routine first. This
+        # prevents a background run's "Always allow" from silently changing
+        # the Bot or account-wide connector policy.
+        if approval_routine_id and permission_key and proactive_store is not None:
+            routine = proactive_store.get_routine(str(approval_routine_id))
+            if (
+                routine
+                and str(routine.get("user_id") or "") == user_id
+                and str(routine.get("bot_id") or "") == str(approval_bot_id or "")
+            ):
+                execution_definition = dict(routine.get("execution_definition") or {})
+                routine_permissions = dict(execution_definition.get("tool_permissions") or {})
+                routine_permissions[permission_key] = "allow"
+                execution_definition["tool_permissions"] = routine_permissions
+                proactive_store.update_routine(
+                    str(approval_routine_id),
+                    execution_definition=execution_definition,
+                )
+        elif approval_bot_id and bot_store is not None and payload.tool_name:
+            bot = bot_store.get_bot(user_id, str(approval_bot_id))
+            if bot:
+                capabilities = dict(bot.get("capabilities") or {})
+                bot_permissions = dict(capabilities.get("tool_permissions") or {})
+                bot_permissions[permission_key] = "allow"
+                capabilities["tool_permissions"] = bot_permissions
+                bot_store.update_bot(
+                    user_id,
+                    str(approval_bot_id),
+                    capabilities=_normalize_bot_capabilities(capabilities),
+                )
+        elif payload.connector_id and payload.tool_name:
             existing = chat_store.get_personal_connector(user_id, payload.connector_id)
             if existing:
                 perms = dict(existing.get("tool_permissions") or {})
@@ -7179,23 +7214,6 @@ async def resume_chat_interrupt_endpoint(
                     user_id,
                     payload.connector_id,
                     tool_permissions=perms,
-                )
-        if approval_bot_id and bot_store is not None and payload.tool_name:
-            bot = bot_store.get_bot(user_id, str(approval_bot_id))
-            if bot:
-                capabilities = dict(bot.get("capabilities") or {})
-                bot_permissions = dict(capabilities.get("tool_permissions") or {})
-                permission_key = (
-                    f"{payload.connector_id}:{payload.tool_name}"
-                    if payload.connector_id
-                    else f"builtin:{payload.tool_name}"
-                )
-                bot_permissions[permission_key] = "allow"
-                capabilities["tool_permissions"] = bot_permissions
-                bot_store.update_bot(
-                    user_id,
-                    str(approval_bot_id),
-                    capabilities=_normalize_bot_capabilities(capabilities),
                 )
 
     data_dict["action"] = "decline" if explicit_decline else ("approve" if explicit_approve else action)
