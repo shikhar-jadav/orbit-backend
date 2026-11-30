@@ -192,6 +192,29 @@ def _require_checkpoint_tool_started(
         )
 
 
+class CheckpointOutcomeUncertainError(RuntimeError):
+    """A durable tool call began but Orbit could not confirm its final result."""
+
+    outcome_uncertain = True
+
+    def __init__(self, approval_id: str, tool_name: str):
+        self.approval_id = approval_id
+        super().__init__(
+            f"Orbit could not confirm the result of approved action '{tool_name}'. "
+            "The action was not replayed. Verify the connected service before retrying."
+        )
+
+
+def _raise_if_checkpoint_outcome_uncertain(
+    checkpoint_approval_ids: Dict[str, str],
+    tool_call_id: str,
+    tool_name: str,
+) -> None:
+    approval_id = checkpoint_approval_ids.get(tool_call_id)
+    if approval_id:
+        raise CheckpointOutcomeUncertainError(approval_id, tool_name) from None
+
+
 def _collapse_exact_repeated_response(text: str) -> str:
     """Remove a response block repeated verbatim by successive agent turns."""
     value = (text or "").strip()
@@ -1839,7 +1862,8 @@ class ReActAgent:
                                         tool_result = "Blocked: explicit approval is required, but a secure approval session is unavailable. Retry from the Orbit chat."
                                     else:
                                         request_id, future, approval_events = approval
-                                        checkpoint_approval_ids[tool_id] = request_id
+                                        if approval_context and approval_context.get("background_run"):
+                                            checkpoint_approval_ids[tool_id] = request_id
                                         for approval_event in approval_events:
                                             yield approval_event
                                         user_decision = await _await_action_approval(
@@ -1866,6 +1890,7 @@ class ReActAgent:
                                                     input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
                                                 )
                                             except Exception as exc:
+                                                _raise_if_checkpoint_outcome_uncertain(checkpoint_approval_ids, tool_id, tool_name)
                                                 tool_result = f"Error executing {tool_name}: {exc}"
                                         else:
                                             chat_store.update_approval(
@@ -1889,6 +1914,7 @@ class ReActAgent:
                                                 input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
                                             )
                                     except Exception as exc:
+                                        _raise_if_checkpoint_outcome_uncertain(checkpoint_approval_ids, tool_id, tool_name)
                                         tool_result = f"Error executing {tool_name}: {exc}"
                             else:
                                 p_dec = policy_engine.evaluate_policy(
@@ -1941,6 +1967,7 @@ class ReActAgent:
                                                     input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
                                                 )
                                             except Exception as exc:
+                                                _raise_if_checkpoint_outcome_uncertain(checkpoint_approval_ids, tool_id, tool_name)
                                                 tool_result = f"Error executing {tool_name}: {exc}"
                                         else:
                                             chat_store.update_approval(
@@ -1964,6 +1991,7 @@ class ReActAgent:
                                                 input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
                                             )
                                     except Exception as exc:
+                                        _raise_if_checkpoint_outcome_uncertain(checkpoint_approval_ids, tool_id, tool_name)
                                         tool_result = f"Error executing {tool_name}: {exc}"
                         elif tool_name in mcp_tool_handlers:
                             conn, raw_mcp_name, cached_perm = mcp_tool_handlers[tool_name]
@@ -2038,7 +2066,8 @@ class ReActAgent:
                                     tool_result = "Blocked: this connector action requires approval, but a secure approval session is unavailable. Retry from the Orbit chat."
                                 else:
                                     request_id, future, approval_events = approval
-                                    checkpoint_approval_ids[tool_id] = request_id
+                                    if approval_context and approval_context.get("background_run"):
+                                            checkpoint_approval_ids[tool_id] = request_id
                                     for approval_event in approval_events:
                                         yield approval_event
                                     user_decision = await _await_action_approval(
@@ -2087,6 +2116,7 @@ class ReActAgent:
                                                 input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
                                             )
                                         except Exception as exc:
+                                            _raise_if_checkpoint_outcome_uncertain(checkpoint_approval_ids, tool_id, raw_mcp_name)
                                             tool_result = f"Error calling MCP tool '{raw_mcp_name}': {exc}"
                                     else:
                                         chat_store.update_approval(
@@ -2121,6 +2151,7 @@ class ReActAgent:
                                             input_payload=tool_args, output_payload={"result": str(tool_result)[:500]},
                                         )
                                 except Exception as exc:
+                                    _raise_if_checkpoint_outcome_uncertain(checkpoint_approval_ids, tool_id, raw_mcp_name)
                                     tool_result = f"Error calling MCP tool '{raw_mcp_name}': {exc}"
                         else:
                             tool_result = f"Error: Tool '{tool_name}' not found."

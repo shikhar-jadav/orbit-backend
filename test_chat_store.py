@@ -92,6 +92,54 @@ class TestPostgresChatStore(unittest.TestCase):
             )
             self.assertEqual(self.store.get_approval(approval_id)["status"], "execution_uncertain")
 
+    def test_active_tool_failure_is_persisted_as_uncertain_and_not_resumable(self):
+        with patch.dict(os.environ, {"INTEGRATION_ENCRYPTION_KEY": generate_encryption_key()}):
+            approval_id = "appr-active-failure"
+            user_id = "durable-user"
+            self.store.create_approval(
+                approval_id=approval_id,
+                user_id=user_id,
+                thread_id=None,
+                tool_name="send_message",
+                action_summary="Send the approved message",
+                risk_level="high",
+                details={"routine_id": "routine-active-failure", "run_id": "run-active-failure"},
+            )
+            self.store.save_execution_checkpoint(
+                approval_id=approval_id,
+                user_id=user_id,
+                routine_id="routine-active-failure",
+                run_id="run-active-failure",
+                payload={"messages": [], "pending_tool": {"tool_call_id": "call-active-failure"}},
+            )
+            self.store.resolve_approval_checkpoint(
+                approval_id,
+                user_id=user_id,
+                status="approved",
+                decision={"action": "approve"},
+            )
+            self.assertIsNotNone(
+                self.store.claim_execution_checkpoint(approval_id, user_id=user_id)
+            )
+            self.assertTrue(
+                self.store.mark_execution_checkpoint_tool_started(approval_id, user_id)
+            )
+
+            self.assertTrue(
+                self.store.mark_execution_checkpoint_uncertain(
+                    approval_id,
+                    user_id=user_id,
+                    error="The service response was lost after dispatch.",
+                )
+            )
+            checkpoint = self.store.get_execution_checkpoint(approval_id, user_id=user_id)
+            self.assertEqual(checkpoint["state"], "outcome_uncertain")
+            self.assertEqual(
+                self.store.get_approval(approval_id)["status"],
+                "execution_uncertain",
+            )
+            self.assertEqual(self.store.list_ready_execution_checkpoints(), [])
+
     def test_completed_tool_result_is_restorable_without_reexecution(self):
         with patch.dict(os.environ, {"INTEGRATION_ENCRYPTION_KEY": generate_encryption_key()}):
             approval_id = "appr-durable-result"

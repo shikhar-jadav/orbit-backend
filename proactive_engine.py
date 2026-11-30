@@ -1776,7 +1776,7 @@ class ProactiveEngine:
             except Exception as notify_error:
                 logger.warning("Could not notify about uncertain approval outcome: %s", notify_error)
 
-        ready = self.chat_store.list_ready_execution_checkpoints()
+        ready = self.chat_store.list_ready_execution_checkpoints(limit=500)
         for checkpoint in ready:
             approval_id = str(checkpoint.get("approval_id") or "")
             if approval_id:
@@ -2343,7 +2343,74 @@ class ProactiveEngine:
         except Exception as e:
             duration_ms = int((time.time() - start_time) * 1000)
             completed_iso = utc_now_iso()
+            outcome_uncertain = bool(getattr(e, "outcome_uncertain", False))
             error_str = str(e)
+            if outcome_uncertain:
+                approval_id = str(getattr(e, "approval_id", "") or "")
+                if self.chat_store and approval_id:
+                    try:
+                        marked = self.chat_store.mark_execution_checkpoint_uncertain(
+                            approval_id,
+                            user_id=user_id,
+                            error=error_str,
+                        )
+                        if not marked:
+                            logger.error(
+                                "Could not transition durable approval %s to outcome_uncertain; "
+                                "the checkpoint will be reconciled on restart.",
+                                approval_id,
+                            )
+                    except Exception:
+                        logger.exception(
+                            "Could not persist uncertain outcome for durable approval %s; "
+                            "the checkpoint will be reconciled on restart.",
+                            approval_id,
+                        )
+                self.store.update_run_status(
+                    run_id,
+                    status="needs_attention",
+                    duration_ms=duration_ms,
+                    error=error_str,
+                    completed_at=completed_iso,
+                )
+                self._record_run_message(
+                    run_id,
+                    entry_type="error",
+                    status="needs_attention",
+                    title="Action outcome needs verification",
+                    content=error_str,
+                )
+                self._record_run_message(
+                    run_id,
+                    entry_type="status",
+                    status="needs_attention",
+                    title="Execution paused for verification",
+                    content="Orbit did not replay the action. Verify the result in the connected service before trying again.",
+                )
+                try:
+                    notification = self.store.create_notification(
+                        user_id=user_id,
+                        title=f"Action needs verification: {routine.get('name') or 'Routine'}",
+                        message="Orbit could not confirm whether the external action completed. It was not replayed. Verify the connected service before retrying.",
+                        routine_id=routine_id,
+                        run_id=run_id,
+                        notification_type="approval_outcome_uncertain",
+                        data={"approval_id": approval_id, "execution_state": "outcome_uncertain"},
+                    )
+                    await self.broadcaster.broadcast(
+                        user_id,
+                        {"type": "proactive_notification", "notification": notification},
+                    )
+                except Exception as notify_error:
+                    logger.warning("Could not notify about uncertain tool outcome: %s", notify_error)
+                logger.error("Routine '%s' stopped for uncertain action verification: %s", routine["name"], error_str)
+                return {
+                    "status": "needs_attention",
+                    "run_id": run_id,
+                    "approval_id": approval_id or None,
+                    "error": error_str,
+                }
+
             self.store.update_run_status(
                 run_id,
                 status="failed",

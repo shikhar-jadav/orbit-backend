@@ -3117,6 +3117,53 @@ class PostgresChatStore:
             allowed_from=["approved", "resuming"],
         )
 
+    def mark_execution_checkpoint_uncertain(
+        self,
+        approval_id: str,
+        *,
+        user_id: str,
+        error: str,
+    ) -> bool:
+        """Quarantine a started external action whose outcome cannot be confirmed."""
+        now = _utc_now()
+        safe_error = str(error or "External action outcome could not be confirmed.")[:1000]
+        decision = json.dumps(
+            {"action": "execution_uncertain", "reason": safe_error},
+            ensure_ascii=False,
+        )
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                SELECT state
+                FROM agent_execution_checkpoints
+                WHERE approval_id = %s AND user_id = %s
+                FOR UPDATE
+                """,
+                (approval_id, user_id),
+            ).fetchone()
+            if not row or row["state"] != "tool_executing":
+                return False
+            cursor = connection.execute(
+                """
+                UPDATE agent_execution_checkpoints
+                SET state = 'outcome_uncertain', error = %s, updated_at = %s
+                WHERE approval_id = %s AND user_id = %s AND state = 'tool_executing'
+                """,
+                (safe_error, now, approval_id, user_id),
+            )
+            if not cursor.rowcount:
+                return False
+            connection.execute(
+                """
+                UPDATE approvals
+                SET status = 'execution_uncertain', decision_json = %s, resolved_at = %s
+                WHERE id = %s AND user_id = %s
+                  AND status IN ('pending', 'approved')
+                """,
+                (decision, now, approval_id, user_id),
+            )
+        return True
+
     def complete_execution_checkpoint_tool(
         self,
         approval_id: str,
