@@ -249,20 +249,39 @@ def evaluate_policy(
     connector_info: Optional[Dict[str, Any]] = None,
     approved_tools: Optional[Set[str]] = None,
     user_policy: Optional[Dict[str, Any]] = None,
+    bot_tool_permissions: Optional[Dict[str, str]] = None,
 ) -> PolicyDecision:
     """Evaluate an action before execution. Critical actions always need fresh approval."""
     approved_tools = approved_tools or set()
     user_policy = user_policy or {}
+    bot_tool_permissions = bot_tool_permissions or {}
     conn_name = connector_info.get("name", "Workspace") if connector_info else "Workspace"
     conn_id = connector_info.get("id") if connector_info else None
 
     tool_perms = (connector_info.get("tool_permissions") or {}) if connector_info else {}
     raw_mcp_name = (connector_info.get("raw_name") if connector_info else None) or tool_name
-    configured_perm = (
+    connector_perm = (
         tool_perms.get(raw_mcp_name)
         or tool_perms.get(raw_mcp_name.lower())
         or tool_perms.get(tool_name)
         or tool_perms.get(tool_name.lower())
+    )
+    bot_perm = (
+        bot_tool_permissions.get(f"{conn_id}:{raw_mcp_name}")
+        or bot_tool_permissions.get(f"{conn_id}:{raw_mcp_name.lower()}")
+        or bot_tool_permissions.get(f"builtin:{tool_name}")
+        or bot_tool_permissions.get(f"builtin:{tool_name.lower()}")
+        or bot_tool_permissions.get(raw_mcp_name)
+        or bot_tool_permissions.get(raw_mcp_name.lower())
+        or bot_tool_permissions.get(tool_name)
+        or bot_tool_permissions.get(tool_name.lower())
+    )
+    # Explicit block/ask rules at either scope override a broader allow.
+    configured_perm = (
+        "block" if "block" in {connector_perm, bot_perm}
+        else "approval" if "approval" in {connector_perm, bot_perm}
+        else "allow" if "allow" in {connector_perm, bot_perm}
+        else None
     )
     clean_name = tool_name.lower()
     raw_clean = raw_mcp_name.lower()
