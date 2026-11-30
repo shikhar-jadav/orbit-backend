@@ -60,6 +60,7 @@ from ag_ui.core import (
 )
 from ag_ui.encoder import EventEncoder
 from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 import psycopg
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
@@ -198,6 +199,8 @@ object_storage: Optional[S3ObjectStorage] = None
 chat_store: Optional[PostgresChatStore] = None
 checkpoint_connection: Optional[psycopg.Connection] = None
 checkpointer: Optional[PostgresSaver] = None
+approval_checkpoint_connection: Optional[psycopg.AsyncConnection] = None
+approval_checkpointer: Optional[AsyncPostgresSaver] = None
 memory_store: Optional[MemoryStoreManager] = None
 provider_manager: Optional[RoundRobinProviderManager] = None
 embedding_manager: Optional[RoundRobinEmbeddingManager] = None
@@ -512,7 +515,38 @@ def _initialize_application_state() -> None:
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
     global GMAIL_WATCH_RENEWAL_TASK, database, checkpoint_connection
+    global approval_checkpoint_connection, approval_checkpointer
     _initialize_application_state()
+
+    # Async graph execution uses its own async PostgreSQL saver. The existing
+    # sync saver remains for legacy sync graph/state-inspection APIs.
+    if database is not None and agent is not None:
+        try:
+            async_connection_kwargs = {
+                "autocommit": True,
+                "row_factory": dict_row,
+            }
+            if database.connection_options:
+                async_connection_kwargs["options"] = database.connection_options
+            approval_checkpoint_connection = await psycopg.AsyncConnection.connect(
+                database.connection_string,
+                **async_connection_kwargs,
+            )
+            approval_checkpointer = AsyncPostgresSaver(approval_checkpoint_connection)
+            await approval_checkpointer.setup()
+            agent.configure_approval_checkpointer(approval_checkpointer)
+            print("[INIT] Configured durable async LangGraph approval checkpoints.", flush=True)
+        except Exception as approval_graph_error:
+            print(
+                f"[SECURITY] Async LangGraph approval checkpoints unavailable; approval-required actions will fail closed: {approval_graph_error}",
+                flush=True,
+            )
+            if approval_checkpoint_connection is not None:
+                await approval_checkpoint_connection.close()
+            approval_checkpoint_connection = None
+            approval_checkpointer = None
+            agent.configure_approval_checkpointer(None)
+
     start_workspace_watcher()
     GMAIL_WATCH_RENEWAL_TASK = asyncio.create_task(_gmail_watch_renewal_loop())
 
@@ -552,6 +586,12 @@ async def lifespan(app_instance: FastAPI):
     if proactive_engine:
         await proactive_engine.stop()
         print("[SHUTDOWN] Stopped ProactiveEngine background scheduler.")
+    if approval_checkpoint_connection is not None:
+        await approval_checkpoint_connection.close()
+        approval_checkpoint_connection = None
+        approval_checkpointer = None
+        if agent is not None:
+            agent.configure_approval_checkpointer(None)
     try:
         await mcp_client.close_shared_mcp_http_client()
     except Exception as mcp_close_err:

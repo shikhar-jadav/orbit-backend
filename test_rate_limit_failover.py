@@ -115,3 +115,59 @@ async def test_turn2_429_fails_over_cleanly_after_tool_call():
     done = [e for e in events if e["type"] == "done"]
     assert len(done) == 1
     assert "Echoed: hello" in done[0]["data"]["content"]
+
+
+
+@pytest.mark.asyncio
+async def test_partial_stream_failure_is_not_retried_or_failed_over():
+    manager = RoundRobinProviderManager(env_dict=MOCK_ENV)
+    agent = ReActAgent(provider_manager=manager, tools=[dummy_echo])
+
+    class FakeChunk:
+        def __init__(self, content="", tool_calls=None):
+            self.content = content
+            self.tool_calls = tool_calls or []
+
+        def __add__(self, other):
+            return FakeChunk(
+                self.content + other.content,
+                self.tool_calls or other.tool_calls,
+            )
+
+    fallback_calls = {"n": 0}
+
+    class PartialFailureLLM:
+        model_name = "codestral-2508"
+
+        def bind_tools(self, tools):
+            class Bound:
+                async def astream(self_inner, messages):
+                    yield FakeChunk("Partial answer")
+                    raise RuntimeError("connection reset by peer")
+            return Bound()
+
+    class FallbackLLM:
+        model_name = "GLM-4.7-Flash"
+
+        def bind_tools(self, tools):
+            class Bound:
+                async def astream(self_inner, messages):
+                    fallback_calls["n"] += 1
+                    yield FakeChunk("This must not run")
+            return Bound()
+
+    sequence = [
+        (PartialFailureLLM(), manager.providers[0], 1),
+        (FallbackLLM(), manager.providers[1], 2),
+    ]
+    with patch.object(manager, "get_next_llm", side_effect=lambda **kw: sequence.pop(0)):
+        events = [event async for event in agent.astream_run(user_query="Explain this")]
+
+    assert fallback_calls["n"] == 0
+    assert any(
+        event["type"] == "token" and event["data"]["token"] == "Partial answer"
+        for event in events
+    )
+    errors = [event for event in events if event["type"] == "error"]
+    assert len(errors) == 1
+    assert "connection reset" in errors[0]["data"]["error"]

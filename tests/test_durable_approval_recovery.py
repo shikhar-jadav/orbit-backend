@@ -1,7 +1,8 @@
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, message_to_dict
 
-from agent import _restore_checkpoint_tool_call
+from agent import ReActAgent, _approval_graph_config, _restore_checkpoint_tool_call
+from langgraph.checkpoint.memory import MemorySaver
 
 
 def test_resume_restores_original_assistant_call_after_completed_sibling_tool():
@@ -99,3 +100,41 @@ def test_checkpoint_completion_requires_durable_persistence():
     _complete_checkpoint_tool_or_raise(
         CheckpointStore(), "approval-3", '{"ok": true}', "user-3", "send_message"
     )
+
+
+
+@pytest.mark.asyncio
+async def test_langgraph_approval_interrupt_is_persisted_and_resumes_exact_thread():
+    class ProviderManager:
+        def get_provider_count(self):
+            return 1
+
+    agent = ReActAgent(
+        provider_manager=ProviderManager(),
+        tools=[],
+        approval_checkpointer=MemorySaver(),
+    )
+    approval_id = "approval-langgraph-native-test"
+    config = _approval_graph_config(approval_id)
+    payload = {
+        "request_id": approval_id,
+        "is_approval": True,
+        "tool_name": "send_message",
+        "args": {"to": "person@example.com"},
+    }
+
+    interrupted = await agent.approval_graph.ainvoke(
+        {"approval_payload": payload},
+        config=config,
+    )
+    assert interrupted.get("__interrupt__")
+    snapshot = agent.approval_graph.get_state(config)
+    assert snapshot.tasks
+    assert snapshot.tasks[0].interrupts
+
+    decision = {"action": "approve", "selected_titles": ["Allow once"]}
+    resumed = await agent.resume_approval_gate(approval_id, decision)
+    assert resumed == decision
+
+    final_snapshot = agent.approval_graph.get_state(config)
+    assert final_snapshot.values["decision"] == decision

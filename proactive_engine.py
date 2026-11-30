@@ -1835,12 +1835,43 @@ class ProactiveEngine:
                 error="The owning routine run is already in a terminal state.",
             )
             return {"status": "failed", "run_id": run_id, "reason": "The owning routine run is already in a terminal state."}
+        resume_decision = approval.get("decision") or {}
+        checkpoint_payload = checkpoint.get("payload") or {}
+        if isinstance(checkpoint_payload, dict) and checkpoint_payload.get("approval_engine") == "langgraph_interrupt_v1":
+            try:
+                resume_gate = getattr(self.agent, "resume_approval_gate", None)
+                if not callable(resume_gate):
+                    raise RuntimeError("The LangGraph approval resume method is unavailable.")
+                resume_decision = await resume_gate(approval_id, resume_decision)
+            except Exception as resume_error:
+                error_message = f"LangGraph approval resume failed; no external action was executed: {resume_error}"
+                self.chat_store.update_execution_checkpoint(
+                    approval_id,
+                    state="failed",
+                    user_id=str(checkpoint.get("user_id") or ""),
+                    error=error_message[:1000],
+                )
+                self.store.update_run_status(
+                    run_id,
+                    status="needs_attention",
+                    error=error_message[:1000],
+                )
+                self._record_run_message(
+                    run_id,
+                    entry_type="error",
+                    status="needs_attention",
+                    title="Approval could not be resumed",
+                    content="Orbit stopped before executing the approved action because its LangGraph approval checkpoint could not be resumed. Start a new run after reviewing the approval.",
+                    details={"approval_id": approval_id},
+                )
+                return {"status": "needs_attention", "run_id": run_id, "error": error_message}
+
         return await self.execute_routine_isolated(
             routine_id,
             trigger_source=str(run.get("trigger_source") or "schedule"),
             _existing_run_id=run_id,
             _resume_checkpoint=checkpoint,
-            _resume_decision=approval.get("decision") or {},
+            _resume_decision=resume_decision,
         )
 
     async def _event_worker_loop(self) -> None:
