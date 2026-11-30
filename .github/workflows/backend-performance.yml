@@ -59,7 +59,8 @@ jobs:
             test_security_hardening.py \
             test_proactive_integrations.py \
             test_proactive_api.py \
-            test_rotation.py
+            test_rotation.py \
+            tests/test_custom_approval_rules.py
 
       - name: Run focused bot capability regressions
         run: |
