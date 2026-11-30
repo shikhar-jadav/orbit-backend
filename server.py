@@ -2603,6 +2603,7 @@ class EventRoutineCreateRequest(BaseModel):
     channel_id: Optional[str] = Field(default=None, max_length=100)
     bot_id: Optional[str] = Field(default=None, max_length=100)
     require_approval: bool = False
+    tool_permissions: Optional[Dict[str, str]] = None
 
 
 class EventRoutinePromptRequest(BaseModel):
@@ -3091,6 +3092,11 @@ async def create_event_routine_endpoint(
         **({"team_id": team_id} if source == "slack" else {}),
         **({"email_address": account["provider_account_id"]} if source == "gmail" else {}),
     }
+    routine_permissions = {
+        str(key)[:240]: value
+        for key, value in (body.tool_permissions or {}).items()
+        if isinstance(key, str) and value in {"allow", "approval", "block"}
+    }
     routine = proactive_store.create_routine(
         user_id=user_id,
         name=body.name.strip(),
@@ -3101,7 +3107,10 @@ async def create_event_routine_endpoint(
         webhook_token=webhook_token,
         webhook_secret=webhook_secret,
         trigger_definition=trigger_definition,
-        execution_definition={"instructions": body.instruction.strip()},
+        execution_definition={
+            "instructions": body.instruction.strip(),
+            "tool_permissions": routine_permissions,
+        },
         event_source=source,
         event_type=body.event_type.strip(),
         bot_id=body.bot_id,
