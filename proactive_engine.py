@@ -1952,6 +1952,21 @@ class ProactiveEngine:
                         logger.warning("Could not load bot profile for routine %s: %s", routine_id, bot_lookup_error)
                     if not bot_profile:
                         raise RuntimeError("The bot that owns this routine no longer exists.")
+                execution_definition = routine.get("execution_definition") or {}
+                if isinstance(execution_definition, str):
+                    try:
+                        execution_definition = json.loads(execution_definition)
+                    except Exception:
+                        execution_definition = {}
+                raw_routine_permissions = (
+                    execution_definition.get("tool_permissions")
+                    if isinstance(execution_definition, dict) else {}
+                )
+                routine_tool_permissions = {
+                    str(key)[:240]: value
+                    for key, value in (raw_routine_permissions or {}).items()
+                    if isinstance(key, str) and value in {"allow", "approval", "block"}
+                } if isinstance(raw_routine_permissions, dict) else {}
                 async with asyncio.timeout(1860.0):
                     async for agent_event in self.agent.astream_run(
                         user_query=directive_query,
@@ -1969,6 +1984,7 @@ class ProactiveEngine:
                             "routine_name": routine.get("name"),
                             "background_run": True,
                         },
+                        routine_tool_permissions=routine_tool_permissions,
                         force_approval=bool(routine.get("require_approval")),
                         bot_id=routine_bot_id,
                         bot_name=(bot_profile or {}).get("name"),
