@@ -766,13 +766,10 @@ class ReActAgent:
             # capabilities that remain available in every bot session.
             allowed_builtin_names.update({
                 "manage_memory",
+                "manage_routine",
                 "search_available_tools",
                 "tavily_search",
             })
-            if bot_scoped:
-                # Routine workers currently execute as account-level jobs. Do not let a Bot
-                # create a routine that could later run outside this Bot's capability boundary.
-                allowed_builtin_names.discard("manage_routine")
             runtime_tools = [tool for tool in self.tools if getattr(tool, "name", "") in allowed_builtin_names]
             runtime_tools_by_name = {tool.name: tool for tool in runtime_tools}
             allowed_connector_ids = {
