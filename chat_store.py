@@ -2211,6 +2211,38 @@ class PostgresChatStore:
             )
             return True
 
+    def get_custom_approval_rules(self, user_id: str) -> list[dict[str, Any]]:
+        raw = self.get_setting("security_custom_approval_rules", "[]", user_id=user_id) or "[]"
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        return [item for item in value[:20] if isinstance(item, dict)] if isinstance(value, list) else []
+
+    def save_custom_approval_rules(
+        self, user_id: str, rules: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        normalized = []
+        for item in rules[:20]:
+            if not isinstance(item, dict):
+                continue
+            description = str(item.get("description") or "").strip()
+            effect = str(item.get("effect") or "").lower()
+            if not description or len(description) > 1000 or effect not in {"allow", "ask"}:
+                continue
+            normalized.append({
+                "id": str(item.get("id") or f"rule-{secrets.token_hex(8)}"),
+                "effect": effect,
+                "description": description,
+                "enabled": bool(item.get("enabled", True)),
+            })
+        self.set_setting(
+            "security_custom_approval_rules",
+            json.dumps(normalized, ensure_ascii=False),
+            user_id=user_id,
+        )
+        return normalized
+
     # ------------------------------------------------------------------
     # User UI Preferences (General / Appearance)
     # ------------------------------------------------------------------
