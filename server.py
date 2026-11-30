@@ -2560,6 +2560,7 @@ class RoutineCreateRequest(BaseModel):
     trigger_type: Optional[str] = "timer"
     routine_type: Optional[str] = None
     target_thread_id: Optional[str] = None
+    bot_id: Optional[str] = None
     require_approval: Optional[bool] = False
     trigger_definition: Optional[Dict[str, Any]] = None
     execution_definition: Optional[Dict[str, Any]] = None
@@ -2589,6 +2590,8 @@ class EventRoutineCreateRequest(BaseModel):
     team_id: Optional[str] = Field(default=None, max_length=100)
     channel_name: Optional[str] = Field(default=None, max_length=100)
     channel_id: Optional[str] = Field(default=None, max_length=100)
+    bot_id: Optional[str] = Field(default=None, max_length=100)
+    require_approval: bool = True
 
 
 class EventRoutinePromptRequest(BaseModel):
@@ -2713,6 +2716,7 @@ def _create_scheduled_routine(
     require_approval: bool = False,
     trigger_definition: Optional[Dict[str, Any]] = None,
     execution_definition: Optional[Dict[str, Any]] = None,
+    bot_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     from proactive_engine import parse_schedule_time
 
@@ -2742,6 +2746,7 @@ def _create_scheduled_routine(
         require_approval=require_approval,
         trigger_definition=trigger_definition,
         execution_definition=execution_definition,
+        bot_id=bot_id,
         event_source=(trigger_definition or {}).get("source"),
         event_type=(trigger_definition or {}).get("event_type"),
     )
@@ -2827,7 +2832,7 @@ async def list_routines_endpoint(
 ):
     enabled_only = filter_status.lower() == "active"
     routines = proactive_store.list_routines(
-        user_id=current_user["user_id"], enabled_only=enabled_only
+        user_id=current_user["user_id"], enabled_only=enabled_only, bot_scope=True
     )
     for routine in routines:
         routine.pop("webhook_secret", None)
@@ -2927,6 +2932,8 @@ async def create_event_routine_endpoint(
     filters = _validate_event_filter_tree(body.filters)
 
     user_id = current_user["user_id"]
+    if body.bot_id and (bot_store is None or not bot_store.get_bot(str(user_id), body.bot_id)):
+        raise HTTPException(status_code=404, detail="Bot not found.")
     public_url = ""
     if source in {"github", "slack", "gmail"}:
         public_url = _configured_event_public_url()
@@ -3086,6 +3093,8 @@ async def create_event_routine_endpoint(
         execution_definition={"instructions": body.instruction.strip()},
         event_source=source,
         event_type=body.event_type.strip(),
+        bot_id=body.bot_id,
+        require_approval=bool(body.require_approval),
     )
     response: Dict[str, Any] = {"routine": routine}
     github_hook_id: Optional[int] = None
@@ -3261,6 +3270,7 @@ async def create_routine_endpoint(
             require_approval=bool(body.require_approval),
             trigger_definition=body.trigger_definition,
             execution_definition=body.execution_definition,
+            bot_id=body.bot_id,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
