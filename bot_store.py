@@ -31,6 +31,12 @@ class BotStore:
                 (bot_id, user_id, name.strip(), instructions.strip(),
                  description.strip(), personality.strip(), json.dumps(capabilities or {}), now, now),
             ).fetchone()
+        with self.database.connection() as connection:
+            connection.execute(
+                """INSERT INTO user_bot_settings (user_id, primary_bot_id)
+                   VALUES (%s, %s) ON CONFLICT (user_id) DO NOTHING""",
+                (user_id, bot_id),
+            )
         return dict(row)
 
     def list_bots(self, user_id: str) -> list[dict[str, Any]]:
@@ -227,3 +233,195 @@ class BotStore:
                 (user_id, thread_id),
             ).fetchone()
         return self._profile(row)
+
+
+    def get_primary_bot(self, user_id: str) -> Optional[dict[str, Any]]:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                """SELECT b.id, b.user_id, b.name, b.instructions, b.description,
+                          b.personality, b.capabilities, b.created_at, b.updated_at
+                   FROM user_bot_settings s
+                   JOIN bots b ON b.id = s.primary_bot_id
+                   WHERE s.user_id = %s AND b.user_id = %s""",
+                (user_id, user_id),
+            ).fetchone()
+        return self._profile(row)
+
+    def set_primary_bot(self, user_id: str, bot_id: str) -> Optional[dict[str, Any]]:
+        with self.database.connection() as connection:
+            bot = connection.execute(
+                "SELECT id FROM bots WHERE user_id = %s AND id = %s",
+                (user_id, bot_id),
+            ).fetchone()
+            if not bot:
+                return None
+            connection.execute(
+                """INSERT INTO user_bot_settings (user_id, primary_bot_id)
+                   VALUES (%s, %s)
+                   ON CONFLICT (user_id) DO UPDATE
+                   SET primary_bot_id = EXCLUDED.primary_bot_id,
+                       updated_at = NOW()""",
+                (user_id, bot_id),
+            )
+        return self.get_primary_bot(user_id)
+
+    @staticmethod
+    def _group_members(connection: Any, user_id: str, thread_id: str) -> list[dict[str, Any]]:
+        rows = connection.execute(
+            """SELECT b.id, b.name, b.description, b.personality,
+                      bgm.position, (bg.coordinator_bot_id = b.id) AS is_coordinator
+               FROM bot_group_members bgm
+               JOIN bot_groups bg ON bg.thread_id = bgm.thread_id
+               JOIN bots b ON b.id = bgm.bot_id
+               WHERE bgm.user_id = %s AND bgm.thread_id = %s AND b.user_id = %s
+               ORDER BY bgm.position ASC, b.name ASC""",
+            (user_id, thread_id, user_id),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _group_summary(self, connection: Any, user_id: str, thread_id: str) -> Optional[dict[str, Any]]:
+        row = connection.execute(
+            """SELECT bg.thread_id, bg.user_id, bg.coordinator_bot_id,
+                      t.title, t.created_at, t.updated_at,
+                      (SELECT LEFT(m.content, 180) FROM messages m
+                       WHERE m.thread_id = t.thread_id AND m.role = 'user'
+                       ORDER BY m.id DESC LIMIT 1) AS preview,
+                      (SELECT COUNT(*) FROM messages m
+                       WHERE m.thread_id = t.thread_id AND m.is_active = 1) AS message_count
+               FROM bot_groups bg
+               JOIN threads t ON t.thread_id = bg.thread_id
+               WHERE bg.user_id = %s AND bg.thread_id = %s""",
+            (user_id, thread_id),
+        ).fetchone()
+        if not row:
+            return None
+        result = dict(row)
+        result["members"] = self._group_members(connection, user_id, thread_id)
+        result["is_group"] = True
+        return result
+
+    def create_group(
+        self,
+        user_id: str,
+        bot_ids: list[str],
+        *,
+        title: str = "New group",
+        coordinator_bot_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        members = list(dict.fromkeys(str(item).strip() for item in bot_ids if str(item).strip()))
+        if len(members) < 2:
+            raise ValueError("Choose at least two Bots for a group conversation.")
+        if len(members) > 6:
+            raise ValueError("A group conversation can contain up to six Bots.")
+        group_title = " ".join(str(title or "New group").split())[:72] or "New group"
+        coordinator = str(coordinator_bot_id or "").strip()
+        now = datetime.now(timezone.utc)
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                "SELECT id FROM bots WHERE user_id = %s AND id = ANY(%s)",
+                (user_id, members),
+            ).fetchall()
+            owned_ids = {str(row["id"]) for row in rows}
+            if owned_ids != set(members):
+                raise ValueError("One or more selected Bots do not belong to this account.")
+            if not coordinator:
+                primary = connection.execute(
+                    """SELECT primary_bot_id FROM user_bot_settings
+                       WHERE user_id = %s""",
+                    (user_id,),
+                ).fetchone()
+                preferred = str(primary["primary_bot_id"]) if primary and primary.get("primary_bot_id") else ""
+                coordinator = preferred if preferred in members else members[0]
+            if coordinator not in members:
+                raise ValueError("The coordinator must be one of the group participants.")
+            while True:
+                thread_id = str(secrets.randbelow(900_000_000_000) + 100_000_000_000)
+                inserted = connection.execute(
+                    """INSERT INTO threads (thread_id, title, created_at, updated_at, user_id)
+                       VALUES (%s, %s, %s, %s, %s)
+                       ON CONFLICT (thread_id) DO NOTHING RETURNING thread_id""",
+                    (thread_id, group_title, now, now, user_id),
+                ).fetchone()
+                if inserted:
+                    break
+            connection.execute(
+                """INSERT INTO bot_groups (thread_id, user_id, coordinator_bot_id)
+                   VALUES (%s, %s, %s)""",
+                (thread_id, user_id, coordinator),
+            )
+            connection.executemany(
+                """INSERT INTO bot_group_members
+                   (thread_id, user_id, bot_id, position, created_at)
+                   VALUES (%s, %s, %s, %s, %s)""",
+                [(thread_id, user_id, bot_id, index, now) for index, bot_id in enumerate(members)],
+            )
+            return self._group_summary(connection, user_id, thread_id)
+
+    def get_group(self, user_id: str, thread_id: str) -> Optional[dict[str, Any]]:
+        with self.database.connection() as connection:
+            return self._group_summary(connection, user_id, thread_id)
+
+    def get_group_by_thread(self, user_id: str, thread_id: str) -> Optional[dict[str, Any]]:
+        return self.get_group(user_id, thread_id)
+
+    def list_groups(self, user_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 100))
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                """SELECT thread_id FROM bot_groups
+                   WHERE user_id = %s
+                   ORDER BY thread_id DESC LIMIT %s""",
+                (user_id, safe_limit),
+            ).fetchall()
+            groups = [
+                self._group_summary(connection, user_id, str(row["thread_id"]))
+                for row in rows
+            ]
+        return [group for group in groups if group]
+
+    def update_group(
+        self,
+        user_id: str,
+        thread_id: str,
+        bot_ids: list[str],
+        *,
+        coordinator_bot_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        members = list(dict.fromkeys(str(item).strip() for item in bot_ids if str(item).strip()))
+        if len(members) < 2:
+            raise ValueError("A group conversation must have at least two Bots.")
+        if len(members) > 6:
+            raise ValueError("A group conversation can contain up to six Bots.")
+        with self.database.connection() as connection:
+            group = connection.execute(
+                "SELECT coordinator_bot_id FROM bot_groups WHERE user_id = %s AND thread_id = %s FOR UPDATE",
+                (user_id, thread_id),
+            ).fetchone()
+            if not group:
+                return None
+            rows = connection.execute(
+                "SELECT id FROM bots WHERE user_id = %s AND id = ANY(%s)",
+                (user_id, members),
+            ).fetchall()
+            if {str(row["id"]) for row in rows} != set(members):
+                raise ValueError("One or more selected Bots do not belong to this account.")
+            current_coordinator = str(group["coordinator_bot_id"] or "")
+            coordinator = str(coordinator_bot_id or current_coordinator)
+            if coordinator not in members:
+                raise ValueError("The coordinator must be one of the group participants.")
+            connection.execute(
+                "DELETE FROM bot_group_members WHERE user_id = %s AND thread_id = %s",
+                (user_id, thread_id),
+            )
+            connection.executemany(
+                """INSERT INTO bot_group_members
+                   (thread_id, user_id, bot_id, position, created_at)
+                   VALUES (%s, %s, %s, %s, %s)""",
+                [(thread_id, user_id, bot_id, index, datetime.now(timezone.utc))
+                 for index, bot_id in enumerate(members)],
+            )
+            connection.execute(
+                "UPDATE bot_groups SET coordinator_bot_id = %s, updated_at = NOW() WHERE user_id = %s AND thread_id = %s",
+                (coordinator, user_id, thread_id),
+            )
+            return self._group_summary(connection, user_id, thread_id)

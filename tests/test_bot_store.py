@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from unittest.mock import MagicMock
 
+import pytest
+
 from bot_store import BotStore
 
 
@@ -88,3 +90,11 @@ def test_missing_bot_does_not_create_a_conversation():
 
     assert store.get_or_create_bot_thread("user-a", "missing") is None
     assert connection.execute.call_count == 1
+
+
+def test_group_requires_two_to_six_bots():
+    store = BotStore(_Database(MagicMock()))
+    with pytest.raises(ValueError, match="at least two"):
+        store.create_group("user-a", ["bot-a"])
+    with pytest.raises(ValueError, match="up to six"):
+        store.create_group("user-a", [f"bot-{i}" for i in range(7)])

@@ -246,7 +246,7 @@ class PostgresChatStore:
                 return None
             message_query = """
                 SELECT id, role, content, created_at, selected_version, failed,
-                    tools_json, parts_json
+                    tools_json, parts_json, sender_bot_id
                 FROM messages
                 WHERE thread_id = %s AND is_active = 1
             """
@@ -541,7 +541,7 @@ class PostgresChatStore:
             rows = connection.execute(
                 """
                 SELECT id, role, content, created_at, selected_version, failed,
-                    tools_json, parts_json
+                    tools_json, parts_json, sender_bot_id
                 FROM messages
                 WHERE thread_id = %s AND is_active = 1 AND id > %s
                 ORDER BY id ASC
@@ -731,6 +731,7 @@ class PostgresChatStore:
         content: str,
         tools: Optional[list[dict[str, Any]]] = None,
         parts: Optional[list[dict[str, Any]]] = None,
+        sender_bot_id: Optional[str] = None,
     ) -> dict[str, Any]:
         if role not in {"user", "assistant"}:
             raise ValueError("Message role must be 'user' or 'assistant'.")
@@ -745,11 +746,11 @@ class PostgresChatStore:
                 raise KeyError(thread_id)
             cursor = connection.execute(
                 """
-                INSERT INTO messages (thread_id, role, content, created_at, tools_json, parts_json)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO messages (thread_id, role, content, created_at, tools_json, parts_json, sender_bot_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
                 """,
-                (thread_id, role, content, now, tools_json, parts_json),
+                (thread_id, role, content, now, tools_json, parts_json, sender_bot_id if role == "assistant" else None),
             )
             message_id = cursor.fetchone()["id"]
             if role == "user":
@@ -775,6 +776,7 @@ class PostgresChatStore:
             "created_at": now,
             "tools": tools or [],
             "parts": parts or [],
+            "sender_bot_id": sender_bot_id if role == "assistant" else None,
         }
 
     def add_attachment(
