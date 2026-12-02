@@ -268,7 +268,8 @@ class BotStore:
     @staticmethod
     def _group_members(connection: Any, user_id: str, thread_id: str) -> list[dict[str, Any]]:
         rows = connection.execute(
-            """SELECT b.id, b.name, b.description, b.personality,
+            """SELECT b.id, b.user_id, b.name, b.instructions, b.description,
+                      b.personality, b.capabilities, b.created_at, b.updated_at,
                       bgm.position, (bg.coordinator_bot_id = b.id) AS is_coordinator
                FROM bot_group_members bgm
                JOIN bot_groups bg ON bg.thread_id = bgm.thread_id
@@ -368,9 +369,10 @@ class BotStore:
         safe_limit = max(1, min(int(limit), 100))
         with self.database.connection() as connection:
             rows = connection.execute(
-                """SELECT thread_id FROM bot_groups
-                   WHERE user_id = %s
-                   ORDER BY thread_id DESC LIMIT %s""",
+                """SELECT bg.thread_id FROM bot_groups bg
+                   JOIN threads t ON t.thread_id = bg.thread_id
+                   WHERE bg.user_id = %s
+                   ORDER BY t.updated_at DESC, t.id DESC LIMIT %s""",
                 (user_id, safe_limit),
             ).fetchall()
             groups = [

@@ -90,6 +90,7 @@ from memory_store import (
     active_memory_store_var,
     active_bot_id_var,
 )
+from bot_group_runtime import stream_bot_group
 from bot_runtime import (
     BotExecutionContext,
     BotRuntime,
@@ -782,6 +783,21 @@ def _normalize_bot_capabilities(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]
     }
 
 
+class BotPrimaryRequest(BaseModel):
+    bot_id: str = Field(..., min_length=1, max_length=100)
+
+
+class BotGroupCreateRequest(BaseModel):
+    title: str = Field(default="New group", min_length=1, max_length=72)
+    bot_ids: List[str] = Field(..., min_length=2, max_length=6)
+    coordinator_bot_id: Optional[str] = None
+
+
+class BotGroupUpdateRequest(BaseModel):
+    bot_ids: List[str] = Field(..., min_length=2, max_length=6)
+    coordinator_bot_id: Optional[str] = None
+
+
 class BotCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=60)
     instructions: str = Field(..., min_length=1, max_length=12000)
@@ -817,6 +833,89 @@ def create_bot_endpoint(request: BotCreateRequest, current_user: Dict[str, Any] 
         )
     except UniqueViolation:
         raise HTTPException(status_code=409, detail="A bot with this name already exists.")
+
+
+@app.get("/api/bots/primary")
+def get_primary_bot_endpoint(current_user: Dict[str, Any] = Depends(require_user)):
+    if bot_store is None:
+        raise HTTPException(status_code=503, detail="Bot storage is not ready.")
+    return {"bot": bot_store.get_primary_bot(str(current_user["user_id"]))}
+
+
+@app.put("/api/bots/primary")
+def set_primary_bot_endpoint(
+    request: BotPrimaryRequest,
+    current_user: Dict[str, Any] = Depends(require_user),
+):
+    if bot_store is None:
+        raise HTTPException(status_code=503, detail="Bot storage is not ready.")
+    bot = bot_store.set_primary_bot(str(current_user["user_id"]), request.bot_id)
+    if not bot:
+        raise HTTPException(status_code=404, detail="Bot not found.")
+    return {"bot": bot}
+
+
+@app.get("/api/bot-groups")
+def list_bot_groups_endpoint(current_user: Dict[str, Any] = Depends(require_user)):
+    if bot_store is None:
+        raise HTTPException(status_code=503, detail="Bot storage is not ready.")
+    return {"groups": bot_store.list_groups(str(current_user["user_id"]))}
+
+
+@app.post("/api/bot-groups", status_code=201)
+def create_bot_group_endpoint(
+    request: BotGroupCreateRequest,
+    current_user: Dict[str, Any] = Depends(require_user),
+):
+    if bot_store is None:
+        raise HTTPException(status_code=503, detail="Bot storage is not ready.")
+    try:
+        group = bot_store.create_group(
+            str(current_user["user_id"]),
+            request.bot_ids,
+            title=request.title,
+            coordinator_bot_id=request.coordinator_bot_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if not group:
+        raise HTTPException(status_code=500, detail="The group conversation could not be created.")
+    return group
+
+
+@app.get("/api/bot-groups/{thread_id}")
+def get_bot_group_endpoint(
+    thread_id: str,
+    current_user: Dict[str, Any] = Depends(require_user),
+):
+    if bot_store is None:
+        raise HTTPException(status_code=503, detail="Bot storage is not ready.")
+    group = bot_store.get_group(str(current_user["user_id"]), thread_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="Group conversation not found.")
+    return group
+
+
+@app.put("/api/bot-groups/{thread_id}")
+def update_bot_group_endpoint(
+    thread_id: str,
+    request: BotGroupUpdateRequest,
+    current_user: Dict[str, Any] = Depends(require_user),
+):
+    if bot_store is None:
+        raise HTTPException(status_code=503, detail="Bot storage is not ready.")
+    try:
+        group = bot_store.update_group(
+            str(current_user["user_id"]),
+            thread_id,
+            request.bot_ids,
+            coordinator_bot_id=request.coordinator_bot_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if not group:
+        raise HTTPException(status_code=404, detail="Group conversation not found.")
+    return group
 
 
 @app.get("/api/bots/{bot_id}")
@@ -6749,7 +6848,34 @@ async def chat_stream_endpoint(
     thread_id = request.thread_id
     if thread_id:
         _require_owned_thread(thread_id, current_user)
+    group_info = (
+        bot_store.get_group(str(user_id), str(thread_id))
+        if bot_store is not None and thread_id else None
+    )
     bot_runtime, _exec_ctx = _resolve_bot_execution_context(user_id, thread_id)
+    if group_info:
+        group_members = group_info.get("members") or []
+        primary_record = bot_store.get_primary_bot(str(user_id)) if bot_store is not None else None
+        coordinator_id = str(group_info.get("coordinator_bot_id") or "")
+        if not coordinator_id and primary_record:
+            coordinator_id = str(primary_record.get("id") or "")
+        coordinator_record = next(
+            (item for item in group_members if str(item.get("id")) == coordinator_id),
+            group_members[0] if group_members else None,
+        )
+        if coordinator_record is None:
+            raise HTTPException(status_code=409, detail="This group has no available Bot participants.")
+        group_info["coordinator_bot_id"] = str(coordinator_record["id"])
+        bot_runtime = BotRuntime.from_bot_record(coordinator_record, user_id=str(user_id))
+        _exec_ctx = BotExecutionContext.create(
+            user_id=str(user_id), bot_runtime=bot_runtime, thread_id=str(thread_id)
+        )
+        active_user_id_var.set(_exec_ctx.user_id)
+        active_memory_store_var.set(memory_store)
+        active_proactive_store_var.set(proactive_store)
+        active_bot_id_var.set(_exec_ctx.bot_id)
+        active_thread_id_var.set(_exec_ctx.workspace_id)
+        active_bot_execution_context_var.set(_exec_ctx)
     user_message_record = None
     user_message = request.message.strip() or "Please review the attached files."
     attachments: list[dict[str, Any]] = []
@@ -6788,7 +6914,8 @@ async def chat_stream_endpoint(
         chat_store.attach_to_message(
             thread_id, user_message_record["id"], attachment_ids
         )
-        agent.save_user_checkpoint(thread_id, model_input)
+        if not group_info:
+            agent.save_user_checkpoint(thread_id, model_input)
     else:
         history_dicts = [
             {"role": m.role, "content": m.content} for m in (request.history or [])
@@ -6804,6 +6931,30 @@ async def chat_stream_endpoint(
     active_thread_id_var.set(_exec_ctx.workspace_id)
 
     async def event_generator():
+        if group_info:
+            coordinator_record = next(
+                item for item in (group_info.get("members") or [])
+                if str(item.get("id")) == str(group_info.get("coordinator_bot_id"))
+            )
+            async for payload in stream_bot_group(
+                agent=agent,
+                chat_store=chat_store,
+                group=group_info,
+                coordinator=coordinator_record,
+                model_input=model_input,
+                original_message=user_message,
+                history_dicts=history_dicts,
+                thread_id=str(thread_id),
+                user_id=str(user_id),
+                user_message_record=user_message_record,
+                target_model=target_model,
+                target_provider_index=target_provider_index,
+                active_interrupts=ACTIVE_CHAT_INTERRUPTS,
+                active_interrupt_owners=ACTIVE_CHAT_INTERRUPT_OWNERS,
+            ):
+                yield payload
+            return
+
         collected_tools: list[dict[str, Any]] = []
         collected_parts: list[dict[str, Any]] = []
         try:
