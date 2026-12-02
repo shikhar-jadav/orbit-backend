@@ -84,39 +84,114 @@ class BotStore:
             )
         return result.rowcount > 0
 
-    def create_bot_thread(self, user_id: str, bot_id: str) -> Optional[dict[str, Any]]:
-        bot = self.get_bot(user_id, bot_id)
-        if not bot:
-            return None
+    @staticmethod
+    def _thread_summary(connection: Any, user_id: str, bot_id: str, thread_id: str) -> Optional[dict[str, Any]]:
+        row = connection.execute(
+            """SELECT t.thread_id, t.title, t.created_at, t.updated_at, t.user_id,
+                      COALESCE((SELECT LEFT(m.content, 180) FROM messages m
+                                WHERE m.thread_id = t.thread_id AND m.role = 'user'
+                                ORDER BY m.id DESC LIMIT 1), '') AS preview,
+                      (SELECT COUNT(*) FROM messages m
+                       WHERE m.thread_id = t.thread_id) AS message_count,
+                      bt.bot_id
+               FROM bot_threads bt
+               JOIN threads t ON t.thread_id = bt.thread_id
+               WHERE bt.user_id = %s AND bt.bot_id = %s
+                 AND bt.thread_id = %s AND bt.is_primary = TRUE""",
+            (user_id, bot_id, thread_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_or_create_bot_thread(self, user_id: str, bot_id: str) -> Optional[dict[str, Any]]:
+        """Return the one permanent DM for this user/bot pair.
+
+        Locking the owning bot row serializes first-open requests across workers.
+        The migration promotes the latest legacy thread to primary; if no thread
+        exists yet, this method creates exactly one canonical conversation.
+        """
         now = datetime.now(timezone.utc)
         with self.database.connection() as connection:
-            while True:
-                thread_id = str(secrets.randbelow(900_000_000_000) + 100_000_000_000)
-                inserted = connection.execute(
-                    """INSERT INTO threads (thread_id, title, created_at, updated_at, user_id)
-                       VALUES (%s, %s, %s, %s, %s)
-                       ON CONFLICT (thread_id) DO NOTHING RETURNING thread_id""",
-                    (thread_id, bot["name"], now, now, user_id),
+            bot = connection.execute(
+                """SELECT id, name FROM bots
+                   WHERE user_id = %s AND id = %s
+                   FOR UPDATE""",
+                (user_id, bot_id),
+            ).fetchone()
+            if not bot:
+                return None
+
+            primary = connection.execute(
+                """SELECT thread_id FROM bot_threads
+                   WHERE user_id = %s AND bot_id = %s AND is_primary = TRUE
+                   LIMIT 1""",
+                (user_id, bot_id),
+            ).fetchone()
+
+            if primary:
+                thread_id = str(primary["thread_id"])
+            else:
+                # Defensive legacy adoption for installations where this method
+                # runs before the migration has marked an existing conversation.
+                legacy = connection.execute(
+                    """SELECT bt.thread_id
+                       FROM bot_threads bt
+                       JOIN threads t ON t.thread_id = bt.thread_id
+                       WHERE bt.user_id = %s AND bt.bot_id = %s
+                       ORDER BY t.updated_at DESC NULLS LAST,
+                                t.created_at ASC, bt.created_at ASC, bt.thread_id ASC
+                       LIMIT 1
+                       FOR UPDATE OF bt""",
+                    (user_id, bot_id),
                 ).fetchone()
-                if inserted:
-                    break
-            connection.execute(
-                """INSERT INTO bot_threads (thread_id, bot_id, user_id, created_at)
-                   VALUES (%s, %s, %s, %s)""",
-                (thread_id, bot_id, user_id, now),
-            )
-        return {"thread_id": thread_id, "title": bot["name"], "created_at": now,
-                "updated_at": now, "preview": "", "message_count": 0,
-                "user_id": user_id, "bot_id": bot_id}
+
+                if legacy:
+                    thread_id = str(legacy["thread_id"])
+                    connection.execute(
+                        """UPDATE bot_threads SET is_primary = FALSE
+                           WHERE user_id = %s AND bot_id = %s AND is_primary = TRUE""",
+                        (user_id, bot_id),
+                    )
+                    connection.execute(
+                        """UPDATE bot_threads SET is_primary = TRUE
+                           WHERE user_id = %s AND bot_id = %s AND thread_id = %s""",
+                        (user_id, bot_id, thread_id),
+                    )
+                else:
+                    while True:
+                        thread_id = str(secrets.randbelow(900_000_000_000) + 100_000_000_000)
+                        inserted = connection.execute(
+                            """INSERT INTO threads (thread_id, title, created_at, updated_at, user_id)
+                               VALUES (%s, %s, %s, %s, %s)
+                               ON CONFLICT (thread_id) DO NOTHING RETURNING thread_id""",
+                            (thread_id, bot["name"], now, now, user_id),
+                        ).fetchone()
+                        if inserted:
+                            break
+                    connection.execute(
+                        """INSERT INTO bot_threads (thread_id, bot_id, user_id, created_at, is_primary)
+                           VALUES (%s, %s, %s, %s, TRUE)""",
+                        (thread_id, bot_id, user_id, now),
+                    )
+
+            return self._thread_summary(connection, user_id, bot_id, thread_id)
+
+    def create_bot_thread(self, user_id: str, bot_id: str) -> Optional[dict[str, Any]]:
+        """Backward-compatible alias: creating a bot thread opens its permanent DM."""
+        return self.get_or_create_bot_thread(user_id, bot_id)
 
     def list_bot_threads(
         self, user_id: str, bot_id: str, *, limit: int = 50, offset: int = 0
     ) -> list[dict[str, Any]]:
-        """List a user's sessions belonging to one bot, newest activity first."""
-        safe_limit = max(1, min(int(limit), 100))
-        safe_offset = max(0, int(offset))
+        """Expose only the canonical DM; legacy sessions remain archived."""
+        if max(0, int(offset)) > 0:
+            return []
+        thread = self.get_latest_thread(user_id, bot_id)
+        return [thread] if thread else []
+
+    def get_latest_thread(self, user_id: str, bot_id: str) -> Optional[dict[str, Any]]:
+        """Return the current permanent bot DM, without creating on a GET request."""
         with self.database.connection() as connection:
-            rows = connection.execute(
+            row = connection.execute(
                 """SELECT t.thread_id, t.title, t.created_at, t.updated_at, t.user_id,
                           COALESCE((SELECT LEFT(m.content, 180) FROM messages m
                                     WHERE m.thread_id = t.thread_id AND m.role = 'user'
@@ -126,28 +201,21 @@ class BotStore:
                           bt.bot_id
                    FROM bot_threads bt
                    JOIN threads t ON t.thread_id = bt.thread_id
-                   WHERE bt.user_id = %s AND bt.bot_id = %s
-                   ORDER BY t.updated_at DESC, t.created_at DESC
-                   LIMIT %s OFFSET %s""",
-                (user_id, bot_id, safe_limit + 1, safe_offset),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def get_latest_thread(self, user_id: str, bot_id: str) -> Optional[dict[str, Any]]:
-        with self.database.connection() as connection:
-            row = connection.execute(
-                """SELECT t.thread_id, t.title, t.created_at, t.updated_at, t.user_id,
-                          COALESCE((SELECT LEFT(m.content, 180) FROM messages m
-                                    WHERE m.thread_id = t.thread_id AND m.role = 'user'
-                                    ORDER BY m.id DESC LIMIT 1), '') AS preview,
-                          (SELECT COUNT(*) FROM messages m WHERE m.thread_id = t.thread_id) AS message_count,
-                          bt.bot_id
-                   FROM bot_threads bt JOIN threads t ON t.thread_id = bt.thread_id
-                   WHERE bt.user_id = %s AND bt.bot_id = %s
-                   ORDER BY t.updated_at DESC LIMIT 1""",
+                   WHERE bt.user_id = %s AND bt.bot_id = %s AND bt.is_primary = TRUE
+                   LIMIT 1""",
                 (user_id, bot_id),
             ).fetchone()
         return dict(row) if row else None
+
+    def is_primary_thread(self, user_id: str, thread_id: str) -> bool:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                """SELECT 1 FROM bot_threads
+                   WHERE user_id = %s AND thread_id = %s AND is_primary = TRUE
+                   LIMIT 1""",
+                (user_id, thread_id),
+            ).fetchone()
+        return bool(row)
 
     def get_bot_for_thread(self, user_id: str, thread_id: str) -> Optional[dict[str, Any]]:
         with self.database.connection() as connection:

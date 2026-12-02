@@ -488,6 +488,23 @@ def manage_routine(
         action in {"create", "schedule"} and source in {"github", "slack", "gmail", "webhook"}
     )
 
+    # Bot routines always deliver into that bot's permanent DM, never its
+    # workspace identifier or a routine-specific conversation.
+    target_thread_id = active_thread_id_var.get()
+    if bot_id and action in {"schedule", "create"} and not is_event_action:
+        try:
+            import server as orbit_server
+            bot_store = getattr(orbit_server, "bot_store", None)
+            bot_thread = (
+                bot_store.get_or_create_bot_thread(str(user_id), str(bot_id))
+                if bot_store is not None else None
+            )
+            if not bot_thread:
+                return "Error: this Bot's permanent conversation is unavailable."
+            target_thread_id = str(bot_thread["thread_id"])
+        except Exception as exc:
+            return f"Error: could not open this Bot's permanent conversation: {exc}"
+
     if is_event_action:
         if not action_prompt or not action_prompt.strip():
             return "Error: action_prompt is required (instructions for what Orbit should do when the event occurs)."
@@ -630,7 +647,7 @@ def manage_routine(
                 schedule_display=f"Once at {next_run}",
                 one_shot=True,
                 next_run_at=next_run,
-                target_thread_id=active_thread_id_var.get(),
+                target_thread_id=target_thread_id,
                 bot_id=bot_id,
             )
             return (
@@ -657,7 +674,7 @@ def manage_routine(
             schedule_display=f"UTC cron: {expression}",
             one_shot=False,
             next_run_at=next_iso,
-            target_thread_id=active_thread_id_var.get(),
+            target_thread_id=target_thread_id,
             require_approval=require_approval_for_writes,
             bot_id=bot_id,
         )

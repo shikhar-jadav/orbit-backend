@@ -971,6 +971,13 @@ async def branch_thread(
     current_user: Dict[str, Any] = Depends(require_user),
 ):
     _require_owned_thread(thread_id, current_user)
+    if bot_store is not None and bot_store.get_bot_for_thread(
+        str(current_user["user_id"]), str(thread_id)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Bots use one permanent DM. Branching into another bot conversation is not available.",
+        )
     branched = chat_store.branch_thread(
         thread_id,
         request.user_message_id,
@@ -1858,6 +1865,13 @@ async def select_turn_version(
 @app.delete("/threads/{thread_id}")
 async def delete_thread(thread_id: str, current_user: Dict[str, Any] = Depends(require_user)):
     _require_owned_thread(thread_id, current_user)
+    if bot_store is not None and bot_store.is_primary_thread(
+        str(current_user["user_id"]), str(thread_id)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="This is the bot's permanent DM and cannot be deleted separately.",
+        )
     cleanup = chat_store.get_thread_cleanup_info(thread_id)
     chat_store.delete_thread(thread_id, user_id=current_user["user_id"])
     _cleanup_thread_assets([thread_id], cleanup["storage_names"])
@@ -2776,6 +2790,14 @@ def _create_scheduled_routine(
 ) -> Dict[str, Any]:
     from proactive_engine import parse_schedule_time
 
+    if bot_id:
+        if bot_store is None:
+            raise HTTPException(status_code=503, detail="Bot storage is not ready.")
+        bot_thread = bot_store.get_or_create_bot_thread(str(user_id), str(bot_id))
+        if not bot_thread:
+            raise HTTPException(status_code=404, detail="Bot not found.")
+        target_thread_id = str(bot_thread["thread_id"])
+
     if schedule:
         sched_info = parse_schedule_time(schedule, schedule_timezone)
     else:
@@ -3681,80 +3703,101 @@ async def continue_routine_run_in_chat_endpoint(
             }
         }
 
-    # Reopening an already-promoted run must not append its transcript again.
-    run_thread_id = run.get("chat_thread_id")
-    if run_thread_id:
-        imported_thread = chat_store.get_thread(
-            str(run_thread_id),
-            user_id=current_user["user_id"],
-            include_extras=False,
-        )
-        if imported_thread:
-            thread_id = str(run_thread_id)
-            return response_for_thread(imported_thread)
-
     thread_created = False
-    expected_thread_id = str(routine.get("chat_thread_id") or "")
-    thread_id = expected_thread_id
-    thread_data = (
-        chat_store.get_thread(
+    if routine.get("bot_id"):
+        if bot_store is None:
+            raise HTTPException(status_code=503, detail="Bot storage is not ready.")
+        bot_thread = bot_store.get_or_create_bot_thread(
+            str(current_user["user_id"]), str(routine["bot_id"])
+        )
+        if not bot_thread:
+            raise HTTPException(status_code=404, detail="The bot that owns this routine no longer exists.")
+        thread_id = str(bot_thread["thread_id"])
+        thread_data = chat_store.get_thread(
             thread_id,
             user_id=current_user["user_id"],
             include_extras=False,
         )
-        if thread_id
-        else None
-    )
-    if not thread_data:
-        created = chat_store.create_thread(
-            title=thread_title,
-            user_id=current_user["user_id"],
+        if not thread_data:
+            raise HTTPException(status_code=409, detail="The bot's permanent conversation is unavailable.")
+        # The run was already imported into this bot DM; do not duplicate its transcript.
+        if str(run.get("chat_thread_id") or "") == thread_id:
+            return response_for_thread(thread_data)
+    else:
+        # Reopening an already-promoted run must not append its transcript again.
+        run_thread_id = run.get("chat_thread_id")
+        if run_thread_id:
+            imported_thread = chat_store.get_thread(
+                str(run_thread_id),
+                user_id=current_user["user_id"],
+                include_extras=False,
+            )
+            if imported_thread:
+                thread_id = str(run_thread_id)
+                return response_for_thread(imported_thread)
+    
+        thread_created = False
+        expected_thread_id = str(routine.get("chat_thread_id") or "")
+        thread_id = expected_thread_id
+        thread_data = (
+            chat_store.get_thread(
+                thread_id,
+                user_id=current_user["user_id"],
+                include_extras=False,
+            )
+            if thread_id
+            else None
         )
-        created_thread_id = created["thread_id"]
-        linked_thread_id = proactive_store.set_routine_chat_thread(
-            routine_id,
-            current_user["user_id"],
-            created_thread_id,
-            expected_thread_id=expected_thread_id or None,
-        )
-        if linked_thread_id:
-            thread_id = linked_thread_id
-            thread_created = True
-            if thread_id != created_thread_id:
+        if not thread_data:
+            created = chat_store.create_thread(
+                title=thread_title,
+                user_id=current_user["user_id"],
+            )
+            created_thread_id = created["thread_id"]
+            linked_thread_id = proactive_store.set_routine_chat_thread(
+                routine_id,
+                current_user["user_id"],
+                created_thread_id,
+                expected_thread_id=expected_thread_id or None,
+            )
+            if linked_thread_id:
+                thread_id = linked_thread_id
+                thread_created = True
+                if thread_id != created_thread_id:
+                    chat_store.delete_thread(
+                        created_thread_id,
+                        user_id=current_user["user_id"],
+                    )
+                    thread_data = chat_store.get_thread(
+                        thread_id,
+                        user_id=current_user["user_id"],
+                        include_extras=False,
+                    )
+                    thread_created = False
+            else:
+                # Another first-follow-up request won the compare-and-set. Reuse
+                # its thread rather than making a second sidebar conversation.
                 chat_store.delete_thread(
                     created_thread_id,
                     user_id=current_user["user_id"],
                 )
-                thread_data = chat_store.get_thread(
-                    thread_id,
-                    user_id=current_user["user_id"],
-                    include_extras=False,
+                refreshed_routine = proactive_store.get_routine(routine_id) or {}
+                thread_id = str(refreshed_routine.get("chat_thread_id") or "")
+                thread_data = (
+                    chat_store.get_thread(
+                        thread_id,
+                        user_id=current_user["user_id"],
+                        include_extras=False,
+                    )
+                    if thread_id
+                    else None
                 )
-                thread_created = False
-        else:
-            # Another first-follow-up request won the compare-and-set. Reuse
-            # its thread rather than making a second sidebar conversation.
-            chat_store.delete_thread(
-                created_thread_id,
-                user_id=current_user["user_id"],
-            )
-            refreshed_routine = proactive_store.get_routine(routine_id) or {}
-            thread_id = str(refreshed_routine.get("chat_thread_id") or "")
-            thread_data = (
-                chat_store.get_thread(
-                    thread_id,
-                    user_id=current_user["user_id"],
-                    include_extras=False,
-                )
-                if thread_id
-                else None
-            )
-            if not thread_data:
-                raise HTTPException(
-                    status_code=409,
-                    detail="The routine conversation is being created. Please retry.",
-                )
-
+                if not thread_data:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The routine conversation is being created. Please retry.",
+                    )
+    
     run_messages = proactive_store.list_run_messages(run_id)
     prompt_entry = next(
         (item for item in run_messages if item.get("entry_type") == "prompt"),
