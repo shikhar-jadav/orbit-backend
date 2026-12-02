@@ -60,6 +60,7 @@ jobs:
             test_proactive_integrations.py \
             test_proactive_api.py \
             test_chat_store.py \
+            tests/test_bot_store.py \
             tests/test_durable_approval_recovery.py \
             test_rate_limit_failover.py \
             test_proactive_engine.py \
