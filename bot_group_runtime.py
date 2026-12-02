@@ -10,7 +10,7 @@ from bot_runtime import BotRuntime
 
 
 def _sse(event: Dict[str, Any]) -> str:
-    return f"data: {json.dumps(event, ensure_ascii=False)}\\n\\n"
+    return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
 async def stream_bot_group(
@@ -82,7 +82,7 @@ async def stream_bot_group(
                 f"The user explicitly addressed these specialist Bots: {specialist_names}. "
                 "Create a short, actionable handoff plan. Do not impersonate the specialists "
                 "or provide the final answer yet.\n\n"
-                f"Original user request:\\n{model_input}"
+                f"Original user request:\n{model_input}"
             )
         elif phase == "delegate":
             run_history.extend([
@@ -94,8 +94,8 @@ async def stream_bot_group(
                 "Complete the work assigned to your specialty. Use only your own Bot identity, "
                 "memory, workspace and assigned capabilities. Do not claim to be another Bot. "
                 "Give a concrete contribution the coordinator can synthesize.\n\n"
-                f"Original user request:\\n{model_input}\\n\\n"
-                f"Coordinator handoff:\\n{plan_text}"
+                f"Original user request:\n{model_input}\n\n"
+                f"Coordinator handoff:\n{plan_text}"
             )
         elif phase == "synthesis":
             run_history.extend([
@@ -105,18 +105,18 @@ async def stream_bot_group(
             for contribution in contributions:
                 run_history.append({
                     "role": "assistant",
-                    "content": f"{contribution['bot_name']} contribution:\\n{contribution['content']}",
+                    "content": f"{contribution['bot_name']} contribution:\n{contribution['content']}",
                 })
-            contributions_text = "\\n\\n".join(
-                f"{item['bot_name']}:\\n{item['content']}" for item in contributions
+            contributions_text = "\n\n".join(
+                f"{item['bot_name']}:\n{item['content']}" for item in contributions
             )
             query = (
                 "You are the group's coordinator. Synthesize the specialist contributions into "
                 "one complete answer. Resolve inconsistencies, clearly state any gaps, and do not "
                 "claim that work was done unless the specialist output confirms it.\n\n"
-                f"Original user request:\\n{model_input}\\n\\n"
-                f"Coordinator plan:\\n{plan_text}\\n\\n"
-                f"Specialist contributions:\\n{contributions_text}"
+                f"Original user request:\n{model_input}\n\n"
+                f"Coordinator plan:\n{plan_text}\n\n"
+                f"Specialist contributions:\n{contributions_text}"
             )
         else:
             query = model_input
