@@ -2907,23 +2907,35 @@ class PostgresChatStore:
     # --------------------------------------------------------------------------
 
     def interrupt_pending_approvals(self) -> int:
-        """Interrupt ephemeral chat approvals, but preserve durable routine approvals."""
+        """Interrupt every unfinished approval after restart; never replay its agent turn."""
         now = _utc_now()
+        reason = (
+            "Orbit restarted while this approval was unresolved. "
+            "The pending action was not executed and the original agent run was not resumed."
+        )
         decision_json = json.dumps(
-            {"reason": "Orbit restarted before this approval was completed. Retry the action from chat."},
+            {"action": "interrupted", "reason": reason},
             ensure_ascii=False,
         )
         with self._connection() as connection:
+            # Encrypted snapshots are retained for audit, but unfinished gates
+            # are made ineligible for claiming or automatic execution.
+            connection.execute(
+                """
+                UPDATE agent_execution_checkpoints
+                SET state = 'failed', error = %s, updated_at = %s
+                WHERE state IN (
+                    'waiting_approval', 'approved', 'rejected',
+                    'resuming', 'tool_completed'
+                )
+                """,
+                (reason, now),
+            )
             cursor = connection.execute(
                 """
-                UPDATE approvals AS a
+                UPDATE approvals
                 SET status = 'interrupted', decision_json = %s, resolved_at = %s
-                WHERE a.status = 'pending'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM agent_execution_checkpoints AS c
-                      WHERE c.approval_id = a.id
-                        AND c.state = 'waiting_approval'
-                  )
+                WHERE status = 'pending'
                 """,
                 (decision_json, now),
             )
