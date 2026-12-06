@@ -198,7 +198,7 @@ async def test_python_approval_gate_declines_invalid_response_and_cleans_live_st
     assert owners == {}
 
 
-def test_agent_does_not_construct_langgraph_runtimes():
+def test_agent_uses_python_runtime_without_graph_objects():
     class ProviderManager:
         pass
 
