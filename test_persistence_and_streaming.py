@@ -7,15 +7,7 @@ from test_database import IsolatedPostgresDatabase
 import tools
 from agent import ReActAgent
 from config_manager import RoundRobinProviderManager, ProviderConfig
-from event_streaming import (
-    stream_messages,
-    stream_values,
-    stream_subgraphs,
-    stream_raw_events,
-    format_sse_event,
-    StreamEventAdapter,
-)
-
+from event_streaming import format_sse_event, StreamEventAdapter
 
 class TestMemoryStore(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -122,58 +114,33 @@ class TestEventStreamingHelpers(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(sse.endswith("\n\n"))
 
     async def test_stream_adapter(self):
-        mock_raw_events = [
-            {
-                "method": "messages",
-                "params": {
-                    "data": [
-                        {
-                            "event": "content-block-delta",
-                            "delta": {"type": "text-delta", "text": "Hello "},
-                        }
-                    ]
+        async def python_agent_events():
+            yield {"type": "token", "data": {"token": "Hello "}}
+            yield {"type": "token", "data": {"token": "world!"}}
+            yield {
+                "type": "tool_start",
+                "data": {
+                    "tool": "calculate",
+                    "args": {"expression": "2+2"},
+                    "tool_call_id": "c1",
                 },
-            },
-            {
-                "method": "messages",
-                "params": {
-                    "data": [
-                        {
-                            "event": "content-block-delta",
-                            "delta": {"type": "text-delta", "text": "world!"},
-                        }
-                    ]
+            }
+            yield {
+                "type": "tool_end",
+                "data": {
+                    "tool": "calculate",
+                    "output": "4",
+                    "tool_call_id": "c1",
                 },
-            },
-            {
-                "method": "tools",
-                "params": {
-                    "data": {
-                        "event": "tool-started",
-                        "tool_name": "calculate",
-                        "input": {"expression": "2+2"},
-                        "tool_call_id": "c1",
-                    }
-                },
-            },
-            {
-                "method": "tools",
-                "params": {
-                    "data": {
-                        "event": "tool-finished",
-                        "tool_name": "calculate",
-                        "output": "4",
-                        "tool_call_id": "c1",
-                    }
-                },
-            },
-        ]
-        adapter = StreamEventAdapter(mock_raw_events)
-        events = [e async for e in adapter.to_orbit_events()]
-        self.assertTrue(any(e["type"] == "token" and e["data"]["token"] == "Hello " for e in events))
-        self.assertTrue(any(e["type"] == "tool_start" and e["data"]["tool"] == "calculate" for e in events))
-        self.assertTrue(any(e["type"] == "tool_end" and e["data"]["output"] == "4" for e in events))
-        self.assertTrue(any(e["type"] == "done" and "Hello world!" in e["data"]["content"] for e in events))
+            }
+            yield {"type": "done", "data": {"content": "Hello world!"}}
+
+        adapter = StreamEventAdapter(python_agent_events())
+        events = [event async for event in adapter.to_orbit_events()]
+        self.assertTrue(any(event["type"] == "token" and event["data"]["token"] == "Hello " for event in events))
+        self.assertTrue(any(event["type"] == "tool_start" and event["data"]["tool"] == "calculate" for event in events))
+        self.assertTrue(any(event["type"] == "tool_end" and event["data"]["output"] == "4" for event in events))
+        self.assertTrue(any(event["type"] == "done" and "Hello world!" in event["data"]["content"] for event in events))
 
 
 class TestMemoryStoreStandalone(unittest.IsolatedAsyncioTestCase):
