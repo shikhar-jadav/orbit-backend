@@ -59,11 +59,7 @@ from ag_ui.core import (
     ToolCallStartEvent,
 )
 from ag_ui.encoder import EventEncoder
-from langgraph.checkpoint.postgres import PostgresSaver
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-import psycopg
 from psycopg.errors import UniqueViolation
-from psycopg.rows import dict_row
 
 import auth
 from bot_store import BotStore
@@ -198,10 +194,6 @@ MEDIA_TYPES_BY_EXTENSION = {
 database: Optional[PostgresDatabase] = None
 object_storage: Optional[S3ObjectStorage] = None
 chat_store: Optional[PostgresChatStore] = None
-checkpoint_connection: Optional[psycopg.Connection] = None
-checkpointer: Optional[PostgresSaver] = None
-approval_checkpoint_connection: Optional[psycopg.AsyncConnection] = None
-approval_checkpointer: Optional[AsyncPostgresSaver] = None
 memory_store: Optional[MemoryStoreManager] = None
 provider_manager: Optional[RoundRobinProviderManager] = None
 embedding_manager: Optional[RoundRobinEmbeddingManager] = None
@@ -215,7 +207,7 @@ proactive_engine: Optional[ProactiveEngine] = None
 
 app = FastAPI(
     title="Orbit • ReAct Agent Server",
-    description="Chat workspace for the LangGraph ReAct agent with PostgreSQL memory and token streaming.",
+    description="Chat workspace with a Python ReAct agent, PostgreSQL memory, and token streaming.",
     version="3.0.0",
 )
 
@@ -371,8 +363,8 @@ def _require_owned_thread(thread_id: str, current_user: Dict[str, Any]) -> None:
 
 
 def _cleanup_thread_assets(thread_ids: List[str], storage_names: List[str]) -> None:
-    if object_storage is None or checkpointer is None:
-        raise RuntimeError("Object storage and PostgreSQL checkpointer are not initialized.")
+    if object_storage is None:
+        raise RuntimeError("Object storage is not initialized.")
     for storage_name in storage_names:
         if storage_name:
             object_storage.delete(storage_name)
@@ -381,7 +373,6 @@ def _cleanup_thread_assets(thread_ids: List[str], storage_names: List[str]) -> N
         safe_tid = "".join(c for c in tid if c.isalnum() or c in ("-", "_"))
         if not safe_tid:
             continue
-        checkpointer.delete_thread(tid)
         object_storage.delete_prefix(f"workspaces/{safe_tid}")
         target_dir = (ws_root / safe_tid).resolve()
         if target_dir.parent == ws_root and target_dir.is_dir():
@@ -399,8 +390,8 @@ if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 def _initialize_application_state() -> None:
-    global database, object_storage, chat_store, checkpoint_connection
-    global checkpointer, memory_store, provider_manager, embedding_manager, agent, task_store
+    global database, object_storage, chat_store
+    global memory_store, provider_manager, embedding_manager, agent, task_store
     global task_engine, proactive_store, provider_integration_store, proactive_engine, bot_store
 
     if database is not None:
@@ -421,12 +412,6 @@ def _initialize_application_state() -> None:
                 f"[INIT] S3 Object storage not configured ({obj_err}); proceeding without it."
             )
             object_storage = None
-        checkpoint_connection = database.connect(
-            autocommit=True,
-            row_factory=dict_row,
-        )
-        checkpointer = PostgresSaver(checkpoint_connection)
-        checkpointer.setup()
         memory_store = create_memory_store(database)
         provider_manager = RoundRobinProviderManager()
         try:
@@ -439,7 +424,6 @@ def _initialize_application_state() -> None:
         agent = ReActAgent(
             provider_manager=provider_manager,
             tools=WORKSPACE_AGENT_TOOLS,
-            checkpointer=checkpointer,
             memory_store=memory_store,
         )
         task_store = TaskStore(database)
@@ -447,7 +431,6 @@ def _initialize_application_state() -> None:
             task_store=task_store,
             agent=agent,
             chat_store=chat_store,
-            checkpointer=checkpointer,
         )
         proactive_store = ProactiveStore(database)
         try:
@@ -505,9 +488,6 @@ def _initialize_application_state() -> None:
     except Exception:
         if memory_store is not None and hasattr(memory_store, 'close'):
             memory_store.close()
-        if checkpoint_connection is not None:
-            checkpoint_connection.close()
-            checkpoint_connection = None
         database.close()
         database = None
         raise
@@ -515,39 +495,8 @@ def _initialize_application_state() -> None:
 
 @asynccontextmanager
 async def lifespan(app_instance: FastAPI):
-    global GMAIL_WATCH_RENEWAL_TASK, database, checkpoint_connection
-    global approval_checkpoint_connection, approval_checkpointer
+    global GMAIL_WATCH_RENEWAL_TASK, database
     _initialize_application_state()
-
-    # Async graph execution uses its own async PostgreSQL saver. The existing
-    # sync saver remains for legacy sync graph/state-inspection APIs.
-    if database is not None and agent is not None:
-        try:
-            async_connection_kwargs = {
-                "autocommit": True,
-                "prepare_threshold": 0,
-                "row_factory": dict_row,
-            }
-            if database.connection_options:
-                async_connection_kwargs["options"] = database.connection_options
-            approval_checkpoint_connection = await psycopg.AsyncConnection.connect(
-                database.connection_string,
-                **async_connection_kwargs,
-            )
-            approval_checkpointer = AsyncPostgresSaver(approval_checkpoint_connection)
-            await approval_checkpointer.setup()
-            agent.configure_approval_checkpointer(approval_checkpointer)
-            print("[INIT] Configured durable async LangGraph approval checkpoints.", flush=True)
-        except Exception as approval_graph_error:
-            print(
-                f"[SECURITY] Async LangGraph approval checkpoints unavailable; approval-required actions will fail closed: {approval_graph_error}",
-                flush=True,
-            )
-            if approval_checkpoint_connection is not None:
-                await approval_checkpoint_connection.close()
-            approval_checkpoint_connection = None
-            approval_checkpointer = None
-            agent.configure_approval_checkpointer(None)
 
     start_workspace_watcher()
     GMAIL_WATCH_RENEWAL_TASK = asyncio.create_task(_gmail_watch_renewal_loop())
@@ -588,19 +537,10 @@ async def lifespan(app_instance: FastAPI):
     if proactive_engine:
         await proactive_engine.stop()
         print("[SHUTDOWN] Stopped ProactiveEngine background scheduler.")
-    if approval_checkpoint_connection is not None:
-        await approval_checkpoint_connection.close()
-        approval_checkpoint_connection = None
-        approval_checkpointer = None
-        if agent is not None:
-            agent.configure_approval_checkpointer(None)
     try:
         await mcp_client.close_shared_mcp_http_client()
     except Exception as mcp_close_err:
         print(f"[SHUTDOWN] MCP HTTP client close skipped ({mcp_close_err}).")
-    if checkpoint_connection is not None:
-        checkpoint_connection.close()
-        checkpoint_connection = None
     if memory_store is not None and hasattr(memory_store, "close"):
         memory_store.close()
     if database is not None:
@@ -1085,62 +1025,24 @@ async def branch_thread(
     )
     if branched is None:
         raise HTTPException(status_code=404, detail="Conversation turn not found.")
-    if agent:
-        agent.replace_thread_history(
-            branched["thread"]["thread_id"],
-            agent_history_from_messages(
-                branched["thread"]["thread_id"], branched["messages"]
-            ),
-        )
     return branched
 
 
-def _format_state_snapshot(snapshot: Any) -> Optional[Dict[str, Any]]:
-    if snapshot is None:
-        return None
-    val = snapshot.values if hasattr(snapshot, "values") else {}
-    clean_values = {}
-    for k, v in val.items():
-        if isinstance(v, list):
-            clean_values[k] = [
-                {
-                    "role": getattr(m, "type", "user"),
-                    "content": getattr(m, "content", str(m)),
-                }
-                if hasattr(m, "content")
-                else str(v_item)
-                for v_item in v
-            ]
-        else:
-            clean_values[k] = v
-
+def _current_thread_state(thread_id: str, user_id: str) -> Dict[str, Any]:
+    thread_data = chat_store.get_thread(thread_id, user_id=user_id)
+    if thread_data is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    messages = agent_history_from_messages(thread_id, thread_data.get("messages") or [])
+    thread_meta = thread_data.get("thread") or {}
     return {
-        "values": clean_values,
-        "next": list(getattr(snapshot, "next", ())),
-        "config": getattr(snapshot, "config", {}),
-        "metadata": getattr(snapshot, "metadata", {}),
-        "created_at": getattr(snapshot, "created_at", None),
-        "parent_config": getattr(snapshot, "parent_config", None),
-        "tasks": [
-            {
-                "id": getattr(t, "id", None),
-                "name": getattr(t, "name", None),
-                "error": str(getattr(t, "error", None)) if getattr(t, "error", None) else None,
-                "interrupts": list(getattr(t, "interrupts", ())),
-            }
-            for t in getattr(snapshot, "tasks", ())
-        ],
+        "values": {"messages": messages},
+        "next": [],
+        "config": {"configurable": {"thread_id": thread_id}},
+        "metadata": {"source": "postgres_chat_store"},
+        "created_at": thread_meta.get("updated_at"),
+        "parent_config": None,
+        "tasks": [],
     }
-
-
-class UpdateStateRequest(BaseModel):
-    values: Dict[str, Any]
-    as_node: Optional[str] = None
-    checkpoint_id: Optional[str] = None
-
-
-class ReplayRequest(BaseModel):
-    checkpoint_id: str
 
 
 @app.get("/threads/{thread_id}/state")
@@ -1150,18 +1052,11 @@ async def get_thread_state_endpoint(
     checkpoint_id: Optional[str] = None,
     current_user: Dict[str, Any] = Depends(require_user),
 ):
-    """Retrieve the StateSnapshot for a thread (or a specific checkpoint within that thread)."""
+    """Return current conversation state from PostgreSQL."""
     _require_owned_thread(thread_id, current_user)
-    if not agent:
-        raise HTTPException(status_code=500, detail="Agent is not initialized.")
-    config: Dict[str, Any] = {"configurable": {"thread_id": thread_id}}
     if checkpoint_id:
-        config["configurable"]["checkpoint_id"] = checkpoint_id
-    try:
-        snapshot = agent.get_state(config)
-        return {"thread_id": thread_id, "snapshot": _format_state_snapshot(snapshot)}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get state: {e}")
+        raise HTTPException(status_code=404, detail="Historical graph checkpoints are no longer available.")
+    return {"thread_id": thread_id, "snapshot": _current_thread_state(thread_id, str(current_user["user_id"]))}
 
 
 @app.get("/threads/{thread_id}/history")
@@ -1170,63 +1065,34 @@ async def get_thread_state_history_endpoint(
     thread_id: str,
     current_user: Dict[str, Any] = Depends(require_user),
 ):
-    """Retrieve full chronological checkpoint history for a thread."""
+    """Return the current PostgreSQL-backed conversation snapshot."""
     _require_owned_thread(thread_id, current_user)
-    if not agent:
-        raise HTTPException(status_code=500, detail="Agent is not initialized.")
-    config = {"configurable": {"thread_id": thread_id}}
-    try:
-        history = agent.get_state_history(config)
-        return {
-            "thread_id": thread_id,
-            "checkpoints": [_format_state_snapshot(s) for s in history],
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get state history: {e}")
+    snapshot = _current_thread_state(thread_id, str(current_user["user_id"]))
+    return {"thread_id": thread_id, "checkpoints": [snapshot]}
 
 
 @app.post("/threads/{thread_id}/state")
 @app.post("/api/threads/{thread_id}/state")
 async def update_thread_state_endpoint(
     thread_id: str,
-    payload: UpdateStateRequest,
+    payload: Dict[str, Any],
     current_user: Dict[str, Any] = Depends(require_user),
 ):
-    """
-    Update the graph state at a checkpoint (creates a new checkpoint).
-    Optionally treat update as coming from a specific node (`as_node`).
-    """
+    """Graph-state mutation is replaced by conversation editing and version APIs."""
     _require_owned_thread(thread_id, current_user)
-    if not agent:
-        raise HTTPException(status_code=500, detail="Agent is not initialized.")
-    config: Dict[str, Any] = {"configurable": {"thread_id": thread_id}}
-    if payload.checkpoint_id:
-        config["configurable"]["checkpoint_id"] = payload.checkpoint_id
-    try:
-        updated_config = agent.update_state(
-            config, payload.values, as_node=payload.as_node
-        )
-        return {"status": "state_updated", "config": updated_config}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to update state: {e}")
+    raise HTTPException(status_code=410, detail="Execution graph state is no longer editable. Use conversation editing and regeneration instead.")
 
 
 @app.post("/threads/{thread_id}/replay")
 @app.post("/api/threads/{thread_id}/replay")
 async def replay_thread_endpoint(
     thread_id: str,
-    payload: ReplayRequest,
+    payload: Dict[str, Any],
     current_user: Dict[str, Any] = Depends(require_user),
 ):
-    """Replay/time-travel: re-executes steps from a specific prior checkpoint."""
+    """Graph replay is not supported by the Python agent loop."""
     _require_owned_thread(thread_id, current_user)
-    if not agent:
-        raise HTTPException(status_code=500, detail="Agent is not initialized.")
-    try:
-        result = agent.replay(thread_id=thread_id, checkpoint_id=payload.checkpoint_id)
-        return {"status": "replayed", "result": result}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to replay checkpoint: {e}")
+    raise HTTPException(status_code=410, detail="Graph checkpoint replay is no longer available. Start a new turn or use conversation branching.")
 
 
 def extract_attachment_text(filename: str, content_type: str, content: bytes) -> str:
@@ -1953,11 +1819,6 @@ async def select_turn_version(
     thread = chat_store.get_thread(thread_id, user_id=current_user["user_id"])
     if thread is None:
         raise HTTPException(status_code=404, detail="Conversation not found.")
-    if agent:
-        agent.replace_thread_history(
-            thread_id,
-            agent_history_from_messages(thread_id, thread["messages"]),
-        )
     return thread
 
 
@@ -5968,12 +5829,9 @@ async def agui_endpoint(
     thread = chat_store.get_thread(thread_id, user_id=user_id)
     bot_runtime, _exec_ctx = _resolve_bot_execution_context(user_id, thread_id)
 
-    history = agent.get_thread_history(thread_id)
-    if not history:
-        history = agent_history_from_messages(thread_id, thread["messages"])
+    history = agent_history_from_messages(thread_id, thread["messages"])
 
     user_message_record = chat_store.add_message(thread_id, "user", user_message)
-    agent.save_user_checkpoint(thread_id, user_message)
     active_thread_id_var.set(_exec_ctx.workspace_id)
     settings = chat_store.get_settings(user_id=user_id)
     target_model = settings["model"]
@@ -6142,7 +6000,6 @@ async def agui_endpoint(
                         tools=collected_tools,
                         parts=collected_parts,
                     )
-                    agent.save_assistant_checkpoint(thread_id, assistant_content)
                     yield encoder.encode(
                         TextMessageEndEvent(messageId=assistant_message_id)
                     )
@@ -6914,8 +6771,6 @@ async def chat_stream_endpoint(
         chat_store.attach_to_message(
             thread_id, user_message_record["id"], attachment_ids
         )
-        if not group_info:
-            agent.save_user_checkpoint(thread_id, model_input)
     else:
         history_dicts = [
             {"role": m.role, "content": m.content} for m in (request.history or [])
@@ -7043,7 +6898,6 @@ async def chat_stream_endpoint(
                                 "version_count": 1,
                             }
                         )
-                    agent.save_assistant_checkpoint(thread_id, content)
 
                 if event.get("type") == "tool_end":
                     tool_data = event.get("data", {})
@@ -7294,12 +7148,6 @@ async def regenerate_chat_endpoint(
                     updated_thread = chat_store.get_thread(request.thread_id, user_id=user_id)
                     if updated_thread is None:
                         raise RuntimeError("Conversation disappeared while saving the response.")
-                    agent.replace_thread_history(
-                        request.thread_id,
-                        agent_history_from_messages(
-                            request.thread_id, updated_thread["messages"]
-                        ),
-                    )
                     event.setdefault("data", {}).update(
                         {
                             "turn_id": request.user_message_id,
@@ -7314,12 +7162,6 @@ async def regenerate_chat_endpoint(
                     )
                     updated_thread = chat_store.get_thread(request.thread_id, user_id=user_id)
                     if updated_thread is not None:
-                        agent.replace_thread_history(
-                            request.thread_id,
-                            agent_history_from_messages(
-                                request.thread_id, updated_thread["messages"]
-                            ),
-                        )
                 yield f"data: {json.dumps(event)}\n\n"
                 if event_type in ("interrupt", "ask_question"):
                     yield f": {' ' * 512}\n\n"
@@ -7425,8 +7267,22 @@ async def resume_chat_interrupt_endpoint(
             raise HTTPException(status_code=409, detail="This approval has already been resolved.")
         if checkpoint and checkpoint.get("state") != "waiting_approval":
             raise HTTPException(status_code=409, detail="This approval is already being processed.")
-        if not fut and not checkpoint:
-            raise HTTPException(status_code=410, detail="This approval cannot be resumed. Retry the task from its original conversation.")
+        if not fut:
+            interruption_reason = (
+                "This approval was interrupted because its live agent execution is no longer active. "
+                "The pending action was not executed; start a new run."
+            )
+            chat_store.update_approval(
+                interrupt_id,
+                status="interrupted",
+                decision={"action": "interrupted", "reason": interruption_reason},
+                user_id=user_id,
+            )
+            if checkpoint:
+                chat_store.update_execution_checkpoint(
+                    interrupt_id, state="failed", user_id=user_id, error=interruption_reason
+                )
+            raise HTTPException(status_code=410, detail=interruption_reason)
     else:
         # Non-approval questions are ephemeral and still require their live interrupt owner.
         if not live_owner:
@@ -7534,13 +7390,6 @@ async def resume_chat_interrupt_endpoint(
         ACTIVE_CHAT_INTERRUPT_OWNERS.pop(interrupt_id, None)
         print(f"[Interrupt Resume] Resumed live interrupt '{interrupt_id}' for its owner.")
         return {"ok": True, "resumed": True, "durable": bool(checkpoint)}
-
-    if checkpoint:
-        if proactive_engine is None:
-            raise HTTPException(status_code=503, detail="Approval was saved, but the routine worker is not available yet.")
-        asyncio.create_task(proactive_engine.resume_approval_checkpoint(interrupt_id))
-        print(f"[Interrupt Resume] Queued durable routine checkpoint '{interrupt_id}' for its owner.")
-        return {"ok": True, "resumed": True, "durable": True, "queued": True}
 
     raise HTTPException(status_code=410, detail="This interrupt has expired. Please retry the action.")
 
