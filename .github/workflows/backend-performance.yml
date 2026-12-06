@@ -48,8 +48,8 @@ jobs:
       - name: Compile changed backend modules
         run: |
           python -m py_compile \
-            server.py agent.py bot_store.py bot_group_runtime.py test_server.py \
-            memory_store.py mcp_client.py qdrant_vector.py chat_store.py \
+            server.py agent.py main.py event_streaming.py bot_store.py bot_group_runtime.py test_server.py \
+            memory_store.py mcp_client.py qdrant_vector.py chat_store.py task_engine.py \
             credential_vault.py policy_engine.py proactive_engine.py proactive_integrations.py
 
       - name: Run approval, vault, integration and performance tests
@@ -63,6 +63,7 @@ jobs:
             tests/test_bot_store.py \
             tests/test_bot_group_runtime.py \
             tests/test_durable_approval_recovery.py \
+            test_persistence_and_streaming.py \
             test_rate_limit_failover.py \
             test_proactive_engine.py \
             test_rotation.py \
