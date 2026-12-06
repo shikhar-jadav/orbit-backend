@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from credential_vault import generate_encryption_key
@@ -18,219 +19,137 @@ class TestPostgresChatStore(unittest.TestCase):
         self.test_database.close()
 
 
-    def test_durable_approval_checkpoint_survives_restart_and_quarantines_uncertain_tool(self):
+    def test_restart_interrupts_approved_checkpoint_before_tool_dispatch(self):
         with patch.dict(os.environ, {"INTEGRATION_ENCRYPTION_KEY": generate_encryption_key()}):
             approval_id = "appr-durable-restart"
             user_id = "durable-user"
             self.store.create_approval(
-                approval_id=approval_id,
-                user_id=user_id,
-                thread_id=None,
-                tool_name="send_message",
-                action_summary="Send the approved message",
+                approval_id=approval_id, user_id=user_id, thread_id=None,
+                tool_name="send_message", action_summary="Send the approved message",
                 risk_level="high",
                 details={"routine_id": "routine-1", "run_id": "run-1", "background_run": True},
             )
             self.store.save_execution_checkpoint(
-                approval_id=approval_id,
-                user_id=user_id,
-                routine_id="routine-1",
-                run_id="run-1",
+                approval_id=approval_id, user_id=user_id, routine_id="routine-1", run_id="run-1",
                 payload={
-                    "messages": [
-                        {"type": "human", "data": {"content": "Send the message"}},
-                        {"type": "ai", "data": {"content": "", "tool_calls": [
-                            {"name": "send_message", "args": {"text": "private payload"}, "id": "call-1", "type": "tool_call"}
-                        ]}},
-                    ],
+                    "approval_engine": "python_agent_loop_v1",
                     "pending_tool": {
-                        "name": "send_message",
-                        "bound_name": "send_message",
-                        "tool_call_id": "call-1",
-                        "args": {"text": "private payload"},
+                        "name": "send_message", "bound_name": "send_message",
+                        "tool_call_id": "call-1", "args": {"text": "private payload"},
                     },
-                    "current_turn": 1,
                 },
             )
-
             with self.store._connection() as connection:
                 stored = connection.execute(
                     "SELECT payload_ciphertext FROM agent_execution_checkpoints WHERE approval_id = %s",
                     (approval_id,),
                 ).fetchone()
             self.assertNotIn("private payload", stored["payload_ciphertext"])
-
             restored = self.store.get_execution_checkpoint(approval_id, user_id=user_id)
             self.assertEqual(restored["payload"]["pending_tool"]["tool_call_id"], "call-1")
             self.assertEqual(restored["payload"]["pending_tool"]["args"]["text"], "private payload")
-
-            resolved = self.store.resolve_approval_checkpoint(
-                approval_id,
-                user_id=user_id,
-                status="approved",
-                decision={"action": "approve"},
+            self.store.resolve_approval_checkpoint(
+                approval_id, user_id=user_id, status="approved", decision={"action": "approve"}
             )
-            self.assertEqual(resolved["status"], "approved")
-            claimed = self.store.claim_execution_checkpoint(approval_id, user_id=user_id)
-            self.assertEqual(claimed["state"], "resuming")
-            self.assertTrue(self.store.mark_execution_checkpoint_tool_started(approval_id, user_id))
 
+            self.assertEqual(self.store.interrupt_pending_approvals(), 1)
+            self.assertEqual(self.store.get_approval(approval_id)["status"], "interrupted")
+            checkpoint = self.store.get_execution_checkpoint(approval_id, user_id=user_id)
+            self.assertEqual(checkpoint["state"], "failed")
+            self.assertFalse(self.store.mark_execution_checkpoint_tool_started(approval_id, user_id))
             recovery = self.store.recover_execution_checkpoints()
-            self.assertEqual([item["approval_id"] for item in recovery["uncertain"]], [approval_id])
-            self.assertEqual(
-                self.store.get_execution_checkpoint(approval_id, user_id=user_id)["state"],
-                "outcome_uncertain",
-            )
-            self.assertEqual(self.store.get_approval(approval_id)["status"], "execution_uncertain")
+            self.assertEqual([item["approval_id"] for item in recovery["interrupted"]], [approval_id])
+            self.assertEqual(recovery["uncertain"], [])
 
-    def test_active_tool_failure_is_persisted_as_uncertain_and_not_resumable(self):
+    def test_active_tool_failure_is_persisted_as_uncertain_without_replay(self):
         with patch.dict(os.environ, {"INTEGRATION_ENCRYPTION_KEY": generate_encryption_key()}):
             approval_id = "appr-active-failure"
             user_id = "durable-user"
             self.store.create_approval(
-                approval_id=approval_id,
-                user_id=user_id,
-                thread_id=None,
-                tool_name="send_message",
-                action_summary="Send the approved message",
+                approval_id=approval_id, user_id=user_id, thread_id=None,
+                tool_name="send_message", action_summary="Send the approved message",
                 risk_level="high",
                 details={"routine_id": "routine-active-failure", "run_id": "run-active-failure"},
             )
             self.store.save_execution_checkpoint(
-                approval_id=approval_id,
-                user_id=user_id,
-                routine_id="routine-active-failure",
-                run_id="run-active-failure",
-                payload={"messages": [], "pending_tool": {"tool_call_id": "call-active-failure"}},
+                approval_id=approval_id, user_id=user_id,
+                routine_id="routine-active-failure", run_id="run-active-failure",
+                payload={"pending_tool": {"tool_call_id": "call-active-failure"}},
             )
             self.store.resolve_approval_checkpoint(
-                approval_id,
-                user_id=user_id,
-                status="approved",
-                decision={"action": "approve"},
+                approval_id, user_id=user_id, status="approved", decision={"action": "approve"}
             )
-            self.assertIsNotNone(
-                self.store.claim_execution_checkpoint(approval_id, user_id=user_id)
-            )
-            self.assertTrue(
-                self.store.mark_execution_checkpoint_tool_started(approval_id, user_id)
-            )
-
-            self.assertTrue(
-                self.store.mark_execution_checkpoint_uncertain(
-                    approval_id,
-                    user_id=user_id,
-                    error="The service response was lost after dispatch.",
-                )
-            )
+            self.assertTrue(self.store.mark_execution_checkpoint_tool_started(approval_id, user_id))
+            self.assertTrue(self.store.mark_execution_checkpoint_uncertain(
+                approval_id, user_id=user_id, error="The service response was lost after dispatch."
+            ))
             checkpoint = self.store.get_execution_checkpoint(approval_id, user_id=user_id)
             self.assertEqual(checkpoint["state"], "outcome_uncertain")
-            self.assertEqual(
-                self.store.get_approval(approval_id)["status"],
-                "execution_uncertain",
-            )
-            self.assertEqual(self.store.list_ready_execution_checkpoints(), [])
+            self.assertEqual(self.store.get_approval(approval_id)["status"], "execution_uncertain")
+            recovery = self.store.recover_execution_checkpoints()
+            self.assertEqual([item["approval_id"] for item in recovery["uncertain"]], [approval_id])
 
-    def test_completed_tool_result_is_restorable_without_reexecution(self):
+    def test_completed_tool_result_is_persisted_without_agent_replay(self):
         with patch.dict(os.environ, {"INTEGRATION_ENCRYPTION_KEY": generate_encryption_key()}):
             approval_id = "appr-durable-result"
             user_id = "durable-user"
             self.store.create_approval(
-                approval_id=approval_id,
-                user_id=user_id,
-                thread_id=None,
-                tool_name="create_issue",
-                action_summary="Create the issue",
-                risk_level="high",
+                approval_id=approval_id, user_id=user_id, thread_id=None,
+                tool_name="create_issue", action_summary="Create the issue", risk_level="high",
                 details={"routine_id": "routine-2", "run_id": "run-2"},
             )
             self.store.save_execution_checkpoint(
-                approval_id=approval_id,
-                user_id=user_id,
-                routine_id="routine-2",
-                run_id="run-2",
-                payload={
-                    "messages": [],
-                    "pending_tool": {
-                        "name": "create_issue",
-                        "bound_name": "create_issue",
-                        "tool_call_id": "call-2",
-                        "args": {"title": "Issue"},
-                    },
-                },
+                approval_id=approval_id, user_id=user_id,
+                routine_id="routine-2", run_id="run-2",
+                payload={"pending_tool": {"name": "create_issue", "tool_call_id": "call-2", "args": {"title": "Issue"}}},
             )
             self.store.resolve_approval_checkpoint(
-                approval_id,
-                user_id=user_id,
-                status="approved",
-                decision={"action": "approve"},
+                approval_id, user_id=user_id, status="approved", decision={"action": "approve"}
             )
-            self.assertIsNotNone(self.store.claim_execution_checkpoint(approval_id, user_id=user_id))
             self.assertTrue(self.store.mark_execution_checkpoint_tool_started(approval_id, user_id))
             self.assertTrue(self.store.complete_execution_checkpoint_tool(
                 approval_id, '{"id": 42}', user_id=user_id
             ))
-
-            restored = self.store.get_execution_checkpoint(approval_id, user_id=user_id)
-            self.assertEqual(restored["state"], "tool_completed")
-            self.assertTrue(restored["payload"]["pending_tool_completed"])
-            self.assertEqual(restored["payload"]["pending_tool_result"], '{"id": 42}')
-            self.assertEqual(
-                [item["approval_id"] for item in self.store.list_ready_execution_checkpoints()],
-                [approval_id],
-            )
+            completed = self.store.get_execution_checkpoint(approval_id, user_id=user_id)
+            self.assertEqual(completed["state"], "tool_completed")
+            self.assertTrue(completed["payload"]["pending_tool_completed"])
+            self.assertEqual(completed["payload"]["pending_tool_result"], '{"id": 42}')
+            recovery = self.store.recover_execution_checkpoints()
+            self.assertEqual([item["approval_id"] for item in recovery["interrupted"]], [approval_id])
+            self.assertIn("tool completed before", recovery["interrupted"][0]["error"].lower())
             self.store.finish_execution_checkpoints_for_run("run-2", state="completed")
-            self.assertEqual(self.store.list_ready_execution_checkpoints(), [])
+            self.assertEqual(
+                self.store.get_execution_checkpoint(approval_id, user_id=user_id)["state"], "completed"
+            )
 
-    def test_restart_interrupts_ephemeral_approvals_but_preserves_durable_pending_ones(self):
+    def test_restart_interrupts_durable_and_ephemeral_pending_approvals(self):
         with patch.dict(os.environ, {"INTEGRATION_ENCRYPTION_KEY": generate_encryption_key()}):
-            from proactive_engine import ProactiveStore
-
-            proactive = ProactiveStore(self.test_database.database)
-            run_id = proactive.create_run("routine-3")
             self.store.create_approval(
-                approval_id="appr-durable-pending",
-                user_id="durable-user",
-                thread_id=None,
-                tool_name="send_message",
-                action_summary="Send message",
+                approval_id="appr-durable-pending", user_id="durable-user", thread_id=None,
+                tool_name="send_message", action_summary="Send message",
                 details={"routine_id": "routine-3", "run_id": "run-3"},
             )
             self.store.save_execution_checkpoint(
-                approval_id="appr-durable-pending",
-                user_id="durable-user",
-                routine_id="routine-3",
-                run_id=run_id,
-                payload={"messages": [], "pending_tool": {"tool_call_id": "call-3"}},
+                approval_id="appr-durable-pending", user_id="durable-user",
+                routine_id="routine-3", run_id="run-3",
+                payload={"approval_engine": "python_agent_loop_v1", "pending_tool": {"tool_call_id": "call-3"}},
             )
             self.store.create_approval(
-                approval_id="appr-ephemeral",
-                user_id="durable-user",
-                thread_id=None,
-                tool_name="ask_question",
-                action_summary="Answer a question",
+                approval_id="appr-ephemeral", user_id="durable-user", thread_id=None,
+                tool_name="ask_question", action_summary="Answer a question",
             )
 
-            interrupted = self.store.interrupt_pending_approvals()
-            self.assertEqual(interrupted, 1)
-            self.assertEqual(self.store.get_approval("appr-durable-pending")["status"], "pending")
+            self.assertEqual(self.store.interrupt_pending_approvals(), 2)
+            self.assertEqual(self.store.get_approval("appr-durable-pending")["status"], "interrupted")
             self.assertEqual(self.store.get_approval("appr-ephemeral")["status"], "interrupted")
-            with self.store._connection() as connection:
-                connection.execute(
-                    """
-                    UPDATE agent_execution_checkpoints
-                    SET created_at = (now() - interval '2 hours')::text
-                    WHERE approval_id = %s
-                    """,
-                    ("appr-durable-pending",),
-                )
-            expired = self.store.expire_stale_execution_checkpoints(ttl_seconds=60)
-            self.assertEqual(expired, 1)
-            self.assertEqual(self.store.get_approval("appr-durable-pending")["status"], "expired")
-            run = proactive.get_run(run_id)
-            self.assertEqual(run["status"], "needs_attention")
-            entries = proactive.list_run_messages(run_id)
-            self.assertTrue(any(entry["status"] == "expired" for entry in entries))
+            self.assertEqual(
+                self.store.get_execution_checkpoint("appr-durable-pending", user_id="durable-user")["state"],
+                "failed",
+            )
+            recovery = self.store.recover_execution_checkpoints()
+            self.assertEqual(
+                [item["approval_id"] for item in recovery["interrupted"]], ["appr-durable-pending"]
+            )
 
     def test_persists_threads_messages_and_settings(self):
         thread = self.store.create_thread()
