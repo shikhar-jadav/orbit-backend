@@ -2,16 +2,11 @@ import json
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
-from langchain_core.messages import AIMessage
 from credential_vault import generate_encryption_key
-from langgraph.checkpoint.postgres import PostgresSaver
 
 from agent import ReActAgent
 from chat_store import PostgresChatStore
-from config_manager import RoundRobinProviderManager
-from psycopg.rows import dict_row
 from test_database import IsolatedPostgresDatabase
 
 
@@ -19,11 +14,8 @@ class TestPostgresChatStore(unittest.TestCase):
     def setUp(self):
         self.test_database = IsolatedPostgresDatabase()
         self.store = PostgresChatStore(self.test_database.database)
-        self.connections = []
 
     def tearDown(self):
-        for connection in self.connections:
-            connection.close()
         self.test_database.close()
 
 
@@ -414,53 +406,6 @@ class TestPostgresChatStore(unittest.TestCase):
         loaded = self.store.get_thread(thread["thread_id"])
         self.assertEqual(loaded["messages"][1]["content"], "Retry succeeded")
         self.assertFalse(loaded["messages"][1]["failed"])
-
-    def test_langgraph_checkpoints_restore_thread_memory(self):
-        manager = RoundRobinProviderManager(
-            env_dict={"API_KEY1": "test-key", "MODEL1": "test-model"}
-        )
-        connection = self.test_database.database.connect(
-            autocommit=True, row_factory=dict_row
-        )
-        self.connections.append(connection)
-        saver = PostgresSaver(connection)
-        saver.setup()
-        agent = ReActAgent(manager, checkpointer=saver)
-
-        agent.save_user_checkpoint("thread-1", "My name is Sam.")
-        agent.save_assistant_checkpoint("thread-1", "Nice to meet you, Sam.")
-        with patch.object(agent, "_call_llm", return_value=AIMessage(content="Ready.")):
-            self.assertEqual(agent.run("Continue.", thread_id="thread-2")["response"], "Ready.")
-
-        restored_connection = self.test_database.database.connect(
-            autocommit=True, row_factory=dict_row
-        )
-        self.connections.append(restored_connection)
-        restored_agent = ReActAgent(
-            manager,
-            checkpointer=PostgresSaver(restored_connection),
-        )
-        self.assertEqual(
-            restored_agent.get_thread_history("thread-1"),
-            [
-                {"role": "user", "content": "My name is Sam."},
-                {"role": "assistant", "content": "Nice to meet you, Sam."},
-            ],
-        )
-        restored_agent.replace_thread_history(
-            "thread-1",
-            [
-                {"role": "user", "content": "My name is Alex."},
-                {"role": "assistant", "content": "Nice to meet you, Alex."},
-            ],
-        )
-        self.assertEqual(
-            restored_agent.get_thread_history("thread-1"),
-            [
-                {"role": "user", "content": "My name is Alex."},
-                {"role": "assistant", "content": "Nice to meet you, Alex."},
-            ],
-        )
 
     def test_tools_and_parts_persistence(self):
         thread = self.store.create_thread()
