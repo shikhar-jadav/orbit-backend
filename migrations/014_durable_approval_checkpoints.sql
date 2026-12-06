@@ -1,5 +1,5 @@
--- Durable, encrypted execution snapshots for background approvals.
--- Approval decisions can be resumed after a Render restart without rebuilding an action from a new LLM response.
+-- Encrypted execution snapshots for live background approvals and audit.
+-- Interrupted agent runs are never replayed automatically after a backend restart.
 CREATE TABLE IF NOT EXISTS agent_execution_checkpoints (
     approval_id TEXT PRIMARY KEY REFERENCES approvals(id) ON DELETE CASCADE,
     user_id TEXT NOT NULL,
