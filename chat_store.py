@@ -3295,14 +3295,33 @@ class PostgresChatStore:
                 """,
                 (uncertain_ids or ["__none__"],),
             ).fetchall()
+            completed_tool_rows = connection.execute(
+                """
+                SELECT approval_id, user_id, routine_id, run_id
+                FROM agent_execution_checkpoints
+                WHERE state = 'tool_completed'
+                """
+            ).fetchall()
+            if completed_tool_rows:
+                connection.execute(
+                    """
+                    UPDATE agent_execution_checkpoints
+                    SET state = 'failed',
+                        error = 'An approved tool completed before Orbit restarted. The original agent run was not resumed.',
+                        updated_at = %s
+                    WHERE state = 'tool_completed'
+                    """,
+                    (now,),
+                )
             interrupted_rows = connection.execute(
                 """
-                SELECT approval_id, user_id, routine_id, run_id, state
+                SELECT approval_id, user_id, routine_id, run_id, state, error
                 FROM agent_execution_checkpoints
-                WHERE (
-                    state = 'failed'
-                    AND error LIKE 'Orbit restarted while this approval was unresolved.%'
-                ) OR state = 'tool_completed'
+                WHERE state = 'failed'
+                  AND (
+                    error LIKE 'Orbit restarted while this approval was unresolved.%'
+                    OR error LIKE 'An approved tool completed before Orbit restarted.%'
+                  )
                 ORDER BY updated_at ASC
                 """
             ).fetchall()
