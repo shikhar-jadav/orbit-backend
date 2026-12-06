@@ -128,7 +128,7 @@ class TestRoundRobinAndAgent(unittest.TestCase):
                         tool_call_chunks=[
                             {
                                 "name": "calculate",
-                                "args": "{\\"expression\\": \\"25 * 4\\"}",
+                                "args": '{"expression": "25 * 4"}',
                                 "id": "call_12345",
                                 "index": 0,
                             }
