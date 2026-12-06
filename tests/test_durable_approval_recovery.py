@@ -1,17 +1,21 @@
-import os
-from uuid import uuid4
+import asyncio
+from types import SimpleNamespace
 
-import psycopg
 import pytest
-from psycopg.rows import dict_row
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, message_to_dict
 
-from agent import ReActAgent, _approval_graph_config, _restore_checkpoint_tool_call
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from agent import (
+    ReActAgent,
+    _await_action_approval,
+    _complete_checkpoint_tool_or_raise,
+    _require_checkpoint_tool_started,
+    _restore_checkpoint_tool_call,
+    _start_action_approval,
+    CheckpointOutcomeUncertainError,
+)
 
 
-def test_resume_restores_original_assistant_call_after_completed_sibling_tool():
+def test_restore_original_tool_call_after_completed_sibling_tool():
     assistant = AIMessage(
         content="",
         tool_calls=[
@@ -24,20 +28,18 @@ def test_resume_restores_original_assistant_call_after_completed_sibling_tool():
         assistant,
         ToolMessage(content="Issue #17 found", tool_call_id="call-read", name="lookup_issue"),
     ]
-
     restored, pending_assistant = _restore_checkpoint_tool_call(
         [message_to_dict(message) for message in messages],
         "call-write",
         "create_comment",
     )
-
     assert restored[-1].tool_call_id == "call-read"
     assert restored[1].tool_calls[1]["id"] == "call-write"
     assert pending_assistant is restored[1]
     assert len(restored) == 3
 
 
-def test_resume_rejects_checkpoint_with_missing_or_changed_tool_call():
+def test_restore_rejects_missing_or_changed_tool_call():
     assistant = AIMessage(
         content="",
         tool_calls=[
@@ -45,17 +47,13 @@ def test_resume_rejects_checkpoint_with_missing_or_changed_tool_call():
         ],
     )
     serialized = [message_to_dict(assistant)]
-
     with pytest.raises(RuntimeError, match="tool name"):
         _restore_checkpoint_tool_call(serialized, "call-write", "delete_issue")
-
     with pytest.raises(RuntimeError, match="tool-call ID"):
         _restore_checkpoint_tool_call(serialized, "missing-call", "create_comment")
 
 
 def test_approved_checkpoint_dispatch_fails_closed_when_claim_fails():
-    from agent import _require_checkpoint_tool_started
-
     class CheckpointStore:
         def __init__(self):
             self.calls = []
@@ -67,22 +65,18 @@ def test_approved_checkpoint_dispatch_fails_closed_when_claim_fails():
     store = CheckpointStore()
     with pytest.raises(RuntimeError, match="Could not safely claim"):
         _require_checkpoint_tool_started(store, "approval-1", "user-1")
-
     assert store.calls == [("approval-1", "user-1")]
 
 
 def test_approved_checkpoint_dispatch_accepts_successful_claim():
-    from agent import _require_checkpoint_tool_started
-
     class CheckpointStore:
         def mark_execution_checkpoint_tool_started(self, approval_id, user_id):
             return approval_id == "approval-1" and user_id == "user-1"
 
     _require_checkpoint_tool_started(CheckpointStore(), "approval-1", "user-1")
 
-def test_checkpoint_completion_failure_is_not_reported_as_success():
-    from agent import _complete_checkpoint_tool_or_raise, CheckpointOutcomeUncertainError
 
+def test_checkpoint_completion_failure_is_not_reported_as_success():
     class CheckpointStore:
         def complete_execution_checkpoint_tool(self, approval_id, tool_result, user_id):
             return False
@@ -91,14 +85,11 @@ def test_checkpoint_completion_failure_is_not_reported_as_success():
         _complete_checkpoint_tool_or_raise(
             CheckpointStore(), "approval-2", '{"ok": true}', "user-2", "send_message"
         )
-
     assert error.value.approval_id == "approval-2"
     assert error.value.outcome_uncertain is True
 
 
 def test_checkpoint_completion_requires_durable_persistence():
-    from agent import _complete_checkpoint_tool_or_raise
-
     class CheckpointStore:
         def complete_execution_checkpoint_tool(self, approval_id, tool_result, user_id):
             return True
@@ -108,110 +99,109 @@ def test_checkpoint_completion_requires_durable_persistence():
     )
 
 
+@pytest.mark.asyncio
+async def test_python_approval_gate_persists_owner_bound_approval_and_live_future():
+    class ApprovalStore:
+        def __init__(self):
+            self.approvals = {}
+            self.checkpoints = {}
+
+        def create_approval(self, **kwargs):
+            self.approvals[kwargs["approval_id"]] = kwargs
+
+        def save_execution_checkpoint(self, **kwargs):
+            self.checkpoints[kwargs["approval_id"]] = kwargs
+
+        def update_approval(self, *args, **kwargs):
+            return None
+
+    store = ApprovalStore()
+    interrupts = {}
+    owners = {}
+    decision = SimpleNamespace(
+        action_summary="Post a comment",
+        risk_level="medium",
+        details={"issue": 17},
+        options=["Allow once", "Decline"],
+        policy_rule="write_requires_approval",
+        reason="This action changes an external service.",
+    )
+
+    started = await _start_action_approval(
+        tool_name="create_comment",
+        tool_args={"issue": 17, "body": "Approved"},
+        tool_id="tool-call-1",
+        decision=decision,
+        target_user_id="user-1",
+        chat_store=store,
+        active_interrupts=interrupts,
+        active_interrupt_owners=owners,
+        approval_thread_id="thread-1",
+        approval_context={"background_run": True, "routine_id": "routine-1", "run_id": "run-1"},
+        execution_checkpoint={"messages": [], "pending_tool": {"name": "create_comment"}},
+    )
+    assert started is not None
+    approval_id, future, events = started
+    assert store.approvals[approval_id]["user_id"] == "user-1"
+    assert store.approvals[approval_id]["thread_id"] == "thread-1"
+    assert store.checkpoints[approval_id]["payload"]["approval_engine"] == "python_agent_loop_v1"
+    assert interrupts[approval_id] is future
+    assert interrupts["tool-call-1"] is future
+    assert owners[approval_id] == "user-1"
+    assert [event["type"] for event in events] == ["interrupt", "ask_question"]
+
+    future.set_result({"action": "approve", "selected_titles": ["Allow once"]})
+    resolved = await _await_action_approval(
+        approval_id, future, "tool-call-1", interrupts, owners, timeout_seconds=5
+    )
+    assert resolved["action"] == "approve"
+    assert approval_id not in interrupts
+    assert "tool-call-1" not in interrupts
+    assert approval_id not in owners
+
 
 @pytest.mark.asyncio
-async def test_langgraph_approval_interrupt_is_persisted_and_resumes_exact_thread():
-    class ProviderManager:
-        def get_provider_count(self):
-            return 1
-
-    agent = ReActAgent(
-        provider_manager=ProviderManager(),
-        tools=[],
-        approval_checkpointer=MemorySaver(),
+async def test_python_approval_gate_fails_closed_when_persistence_is_unavailable():
+    started = await _start_action_approval(
+        tool_name="send_message",
+        tool_args={"to": "person@example.com"},
+        tool_id="tool-call-2",
+        decision=SimpleNamespace(
+            action_summary="Send a message",
+            risk_level="high",
+            details={},
+            options=["Allow once", "Decline"],
+            policy_rule="external_write",
+            reason="Explicit approval is required.",
+        ),
+        target_user_id="user-1",
+        chat_store=None,
+        active_interrupts={},
+        active_interrupt_owners={},
     )
-    approval_id = "approval-langgraph-native-test"
-    config = _approval_graph_config(approval_id)
-    payload = {
-        "request_id": approval_id,
-        "is_approval": True,
-        "tool_name": "send_message",
-        "args": {"to": "person@example.com"},
-    }
-
-    interrupted = await agent.approval_graph.ainvoke(
-        {"approval_payload": payload},
-        config=config,
-    )
-    assert interrupted.get("__interrupt__")
-    snapshot = agent.approval_graph.get_state(config)
-    assert snapshot.tasks
-    assert snapshot.tasks[0].interrupts
-
-    decision = {"action": "approve", "selected_titles": ["Allow once"]}
-    resumed = await agent.resume_approval_gate(approval_id, decision)
-    assert resumed == decision
-
-    final_snapshot = agent.approval_graph.get_state(config)
-    assert final_snapshot.values["decision"] == decision
-
+    assert started is None
 
 
 @pytest.mark.asyncio
-async def test_langgraph_approval_interrupt_survives_async_postgres_reconnect():
-    database_url = os.getenv("TEST_DATABASE_URL")
-    if not database_url:
-        pytest.skip("TEST_DATABASE_URL is required for the PostgreSQL checkpointer integration test.")
+async def test_python_approval_gate_declines_invalid_response_and_cleans_live_state():
+    future = asyncio.get_running_loop().create_future()
+    interrupts = {"approval-3": future, "tool-call-3": future}
+    owners = {"approval-3": "user-1"}
+    future.set_result("not-a-dictionary")
 
+    result = await _await_action_approval(
+        "approval-3", future, "tool-call-3", interrupts, owners, timeout_seconds=5
+    )
+    assert result["action"] == "decline"
+    assert "invalid" in result["reason"].lower()
+    assert interrupts == {}
+    assert owners == {}
+
+
+def test_agent_does_not_construct_langgraph_runtimes():
     class ProviderManager:
-        def get_provider_count(self):
-            return 1
+        pass
 
-    approval_id = f"approval-postgres-{uuid4().hex}"
-    config = _approval_graph_config(approval_id)
-    thread_id = config["configurable"]["thread_id"]
-    payload = {
-        "request_id": approval_id,
-        "is_approval": True,
-        "tool_name": "send_message",
-        "args": {"to": "person@example.com"},
-    }
-
-    first_connection = await psycopg.AsyncConnection.connect(
-        database_url,
-        autocommit=True,
-        prepare_threshold=0,
-        row_factory=dict_row,
-    )
-    try:
-        first_saver = AsyncPostgresSaver(first_connection)
-        await first_saver.setup()
-        first_agent = ReActAgent(
-            provider_manager=ProviderManager(),
-            tools=[],
-            approval_checkpointer=first_saver,
-        )
-        paused = await first_agent.approval_graph.ainvoke(
-            {"approval_payload": payload},
-            config=config,
-            durability="sync",
-        )
-        assert paused.get("__interrupt__")
-    finally:
-        await first_connection.close()
-
-    second_connection = await psycopg.AsyncConnection.connect(
-        database_url,
-        autocommit=True,
-        prepare_threshold=0,
-        row_factory=dict_row,
-    )
-    second_saver = AsyncPostgresSaver(second_connection)
-    try:
-        await second_saver.setup()
-        restored_agent = ReActAgent(
-            provider_manager=ProviderManager(),
-            tools=[],
-            approval_checkpointer=second_saver,
-        )
-
-        decision = {"action": "approve", "selected_titles": ["Allow once"]}
-        resumed = await restored_agent.resume_approval_gate(approval_id, decision)
-        assert resumed == decision
-
-        snapshot = await second_saver.aget_tuple(config)
-        assert snapshot is not None
-        assert snapshot.checkpoint["channel_values"]["decision"] == decision
-    finally:
-        await second_saver.adelete_thread(thread_id)
-        await second_connection.close()
+    agent = ReActAgent(provider_manager=ProviderManager(), tools=[])
+    assert not hasattr(agent, "graph")
+    assert not hasattr(agent, "approval_graph")
