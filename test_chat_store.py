@@ -5,7 +5,6 @@ from pathlib import Path
 
 from credential_vault import generate_encryption_key
 
-from agent import ReActAgent
 from chat_store import PostgresChatStore
 from test_database import IsolatedPostgresDatabase
 
