@@ -125,8 +125,8 @@ class MemoryStoreManager:
                 ON orbit_memory_items USING GIN (namespace)
                 """
             )
-            self._migrate_previous_store_tables()
             self._is_postgres = True
+            self._migrate_previous_store_tables()
             logger.info("Initialized Orbit's native PostgreSQL memory store.")
         except Exception as exc:
             logger.exception("Native PostgreSQL memory initialization failed; using in-memory fallback: %s", exc)
@@ -137,6 +137,19 @@ class MemoryStoreManager:
                     pass
                 self._dedicated_conn = None
             self._is_postgres = False
+
+    def _insert_migrated_memory(self, namespace: Tuple[str, ...], key: str, value: Any) -> None:
+        if self._dedicated_conn is None:
+            return
+        now = datetime.now(timezone.utc)
+        self._dedicated_conn.execute(
+            """
+            INSERT INTO orbit_memory_items (namespace, key, value, created_at, updated_at)
+            VALUES (%s, %s, %s::jsonb, %s, %s)
+            ON CONFLICT (namespace, key) DO NOTHING
+            """,
+            (list(namespace), str(key), json.dumps(value, ensure_ascii=False, default=str), now, now),
+        )
 
     def _migrate_previous_store_tables(self) -> None:
         """Copy old LangGraph Store and legacy memory_store rows into Orbit's table."""
@@ -171,7 +184,7 @@ class MemoryStoreManager:
                         except (TypeError, ValueError):
                             value = {"content": value}
                     if isinstance(namespace, (list, tuple)) and isinstance(value, (dict, list, str, int, float, bool)):
-                        self.put(tuple(str(part) for part in namespace), str(row["key"]), value)
+                        self._insert_migrated_memory(tuple(str(part) for part in namespace), str(row["key"]), value)
         except Exception as exc:
             logger.warning("Previous store table migration skipped: %s", exc)
 
@@ -197,7 +210,7 @@ class MemoryStoreManager:
                         if isinstance(value, str):
                             value = json.loads(value)
                         if isinstance(namespace, (list, tuple)) and isinstance(value, dict):
-                            self.put(tuple(str(part) for part in namespace), str(row["key"]), value)
+                            self._insert_migrated_memory(tuple(str(part) for part in namespace), str(row["key"]), value)
                     except Exception:
                         continue
         except Exception as exc:
