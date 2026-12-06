@@ -53,7 +53,7 @@ def test_qdrant_vector_store_direct():
 
 
 def test_memory_store_manager_with_qdrant():
-    store_mgr = MemoryStoreManager(database=None)  # Uses InMemoryStore + Qdrant
+    store_mgr = MemoryStoreManager(database=None)  # Uses the native in-memory store + Qdrant
     assert store_mgr.qdrant_vector is not None
     assert store_mgr.qdrant_vector.is_ready is True
 
