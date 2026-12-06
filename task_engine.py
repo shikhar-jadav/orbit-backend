@@ -4,7 +4,7 @@ Durable Task Execution Engine for Persistent Agent Runs.
 Implements decoupled execution architecture:
 - Separate API lifecycle from Agent execution lifecycle
 - Persistent task queue & task_events in PostgreSQL
-- Background worker execution of LangGraph ReAct Graph with Checkpointers
+- Background worker execution through the custom Python agent loop
 - Real-time SSE event streaming with replay capability on reconnect
 - Human-in-the-loop approvals / pause / resume
 - Crash recovery: orphaned running tasks are detected and resumed from checkpoint on startup
@@ -315,7 +315,7 @@ class TaskBroadcaster:
 class DurableExecutionEngine:
     """
     Coordinates persistent task queue, background worker execution,
-    LangGraph checkpointer resumption, and live event broadcasting.
+    Python agent execution, and live event broadcasting.
     """
 
     def __init__(
@@ -323,13 +323,11 @@ class DurableExecutionEngine:
         task_store: TaskStore,
         agent: Any,
         chat_store: Optional[Any] = None,
-        checkpointer: Optional[Any] = None,
         bot_store: Optional[Any] = None,
     ):
         self.store = task_store
         self.agent = agent
         self.chat_store = chat_store
-        self.checkpointer = checkpointer
         self.bot_store = bot_store
         self.broadcaster = TaskBroadcaster()
         self._worker_task: Optional[asyncio.Task] = None
