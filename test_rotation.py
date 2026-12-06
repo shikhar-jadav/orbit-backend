@@ -1,6 +1,6 @@
+import asyncio
 import unittest
-from unittest.mock import MagicMock, patch
-from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
+from langchain_core.messages import AIMessageChunk
 
 from langchain_core.tools import tool
 from config_manager import RoundRobinProviderManager, ProviderConfig
@@ -117,40 +117,54 @@ class TestRoundRobinAndAgent(unittest.TestCase):
     def test_react_agent_execution_with_mocked_llm(self):
         manager = RoundRobinProviderManager(env_dict=self.mock_env)
         agent = ReActAgent(provider_manager=manager, tools=[calculate])
+        turn_counter = {"count": 0}
 
-        # Mock LLM sequence:
-        # Step 1: Model node runs (Request #1) -> Decides to call "calculate" tool
-        # Step 2: Tool node executes -> returns ToolMessage
-        # Step 3: Model node runs again (Request #2) -> Returns final answer
-        tool_call_msg = AIMessage(
-            content="Let me calculate this for you.",
-            tool_calls=[{
-                "name": "calculate",
-                "args": {"expression": "25 * 4"},
-                "id": "call_12345",
-                "type": "tool_call",
-            }]
-        )
-        final_answer_msg = AIMessage(
-            content="25 * 4 is 100."
-        )
+        class FakeRunnable:
+            async def astream(self, messages):
+                turn_counter["count"] += 1
+                if turn_counter["count"] == 1:
+                    yield AIMessageChunk(
+                        content="",
+                        tool_call_chunks=[
+                            {
+                                "name": "calculate",
+                                "args": "{\\"expression\\": \\"25 * 4\\"}",
+                                "id": "call_12345",
+                                "index": 0,
+                            }
+                        ],
+                    )
+                else:
+                    yield AIMessageChunk(content="25 * 4 is 100.")
 
-        mock_llm_responses = [tool_call_msg, final_answer_msg]
+        class FakeLLM:
+            model_name = "mock-model"
 
-        with patch.object(ReActAgent, "_call_llm", side_effect=mock_llm_responses) as mock_call:
-            res = agent.graph.invoke({"messages": [HumanMessage(content="What is 25 * 4?")]})
+            def bind_tools(self, tools):
+                return FakeRunnable()
 
-            # Check that _call_llm was called twice (initial ReAct step + follow-up step)
-            self.assertEqual(mock_call.call_count, 2)
+        fake_llm = FakeLLM()
+        manager.get_next_llm = lambda **kwargs: (fake_llm, manager.providers[0], 1)
 
-            # Check final message is final_answer_msg
-            final_message = res["messages"][-1]
-            self.assertEqual(final_message.content, "25 * 4 is 100.")
+        async def collect_events():
+            return [
+                event
+                async for event in agent.astream_run(
+                    user_query="What is 25 * 4?",
+                    target_user_id="test-user",
+                )
+            ]
 
-            # Check that tool execution took place in between
-            tool_messages = [m for m in res["messages"] if isinstance(m, ToolMessage)]
-            self.assertEqual(len(tool_messages), 1)
-            self.assertEqual(tool_messages[0].content, "100")
+        events = asyncio.run(collect_events())
+        event_types = [event["type"] for event in events]
+        self.assertEqual(turn_counter["count"], 2)
+        self.assertIn("tool_start", event_types)
+        self.assertIn("tool_end", event_types)
+        tool_event = next(event for event in events if event["type"] == "tool_end")
+        self.assertEqual(tool_event["data"]["output"], "100")
+        final_event = next(event for event in events if event["type"] == "done")
+        self.assertEqual(final_event["data"]["content"], "25 * 4 is 100.")
+
 
 
 if __name__ == "__main__":
