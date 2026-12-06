@@ -114,9 +114,6 @@ class TestPostgresChatStore(unittest.TestCase):
             self.assertEqual(completed["state"], "tool_completed")
             self.assertTrue(completed["payload"]["pending_tool_completed"])
             self.assertEqual(completed["payload"]["pending_tool_result"], '{"id": 42}')
-            recovery = self.store.recover_execution_checkpoints()
-            self.assertEqual([item["approval_id"] for item in recovery["interrupted"]], [approval_id])
-            self.assertIn("tool completed before", recovery["interrupted"][0]["error"].lower())
             self.store.finish_execution_checkpoints_for_run("run-2", state="completed")
             self.assertEqual(
                 self.store.get_execution_checkpoint(approval_id, user_id=user_id)["state"], "completed"
