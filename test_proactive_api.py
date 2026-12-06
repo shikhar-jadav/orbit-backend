@@ -8,7 +8,7 @@ from proactive_engine import ProactiveEngine, ProactiveStore
 from proactive_integrations import ProviderIntegrationStore
 from server import app
 import auth
-from conftest import EmptyCheckpointer, MemoryObjectStorage
+from conftest import MemoryObjectStorage
 
 
 def configure_provider_store(monkeypatch, tmp_path):
@@ -30,7 +30,6 @@ def isolated_stores(postgres_database, monkeypatch):
         "proactive_engine",
         "provider_integration_store",
         "object_storage",
-        "checkpointer",
     )
     previous = {name: getattr(server, name) for name in names}
     store = PostgresChatStore(postgres_database)
@@ -49,7 +48,6 @@ def isolated_stores(postgres_database, monkeypatch):
         ProviderIntegrationStore(postgres_database),
     )
     monkeypatch.setattr(server, "object_storage", MemoryObjectStorage())
-    monkeypatch.setattr(server, "checkpointer", EmptyCheckpointer())
     yield
     for name, value in previous.items():
         setattr(server, name, value)
