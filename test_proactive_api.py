@@ -1096,7 +1096,7 @@ def test_legacy_webhook_credentials_are_migrated(postgres_database):
 
 
 
-def test_durable_approval_can_be_resolved_after_process_restart(test_client, auth_headers, monkeypatch):
+def test_durable_approval_after_restart_is_interrupted_and_not_resumed(test_client, auth_headers, monkeypatch):
     headers, user_id = auth_headers
     monkeypatch.setenv("INTEGRATION_ENCRYPTION_KEY", generate_encryption_key())
     approval_id = "appr-restart-endpoint"
@@ -1119,7 +1119,7 @@ def test_durable_approval_can_be_resolved_after_process_restart(test_client, aut
         routine_id="routine-restart",
         run_id="run-restart",
         payload={
-            "messages": [],
+            "approval_engine": "python_agent_loop_v1",
             "pending_tool": {
                 "name": "create_issue",
                 "bound_name": "create_issue",
@@ -1129,19 +1129,13 @@ def test_durable_approval_can_be_resolved_after_process_restart(test_client, aut
         },
     )
 
-    async def fake_resume(_approval_id):
-        return {"status": "queued"}
-
-    monkeypatch.setattr(server.proactive_engine, "resume_approval_checkpoint", fake_resume)
     response = test_client.post(
         f"/api/chat/interrupt/{approval_id}/resume",
         json={"action": "approve"},
         headers=headers,
     )
 
-    assert response.status_code == 200
-    assert response.json()["durable"] is True
-    assert response.json()["queued"] is True
-    assert server.chat_store.get_approval(approval_id)["status"] == "approved"
-    assert server.chat_store.get_execution_checkpoint(approval_id, user_id=user_id)["state"] == "approved"
-
+    assert response.status_code == 410
+    assert "pending action was not executed" in response.json()["detail"].lower()
+    assert server.chat_store.get_approval(approval_id)["status"] == "interrupted"
+    assert server.chat_store.get_execution_checkpoint(approval_id, user_id=user_id)["state"] == "failed"
