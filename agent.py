@@ -5,7 +5,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from uuid import uuid4
-from typing import List, Optional, Any, AsyncGenerator, Dict, TypedDict
+from typing import List, Optional, Any, AsyncGenerator, Dict
 
 # Reconfigure stdout/stderr for Unicode safety on Windows
 if hasattr(sys.stdout, "reconfigure"):
@@ -22,10 +22,6 @@ from langchain_core.messages import (
     message_to_dict,
     messages_from_dict,
 )
-from langgraph.graph import StateGraph, START, END, MessagesState
-from langgraph.prebuilt import ToolNode, tools_condition
-from langgraph.config import get_stream_writer
-from langgraph.types import Command, RetryPolicy, interrupt
 
 from config_manager import RoundRobinProviderManager, ProviderConfig
 from tools import AGENT_TOOLS, ALL_AGENT_TOOLS, WORKSPACE_AGENT_TOOLS
@@ -39,20 +35,6 @@ from bot_runtime import (
     build_platform_context,
     load_bot_workspace_context,
 )
-
-def _approval_graph_config(approval_id: str) -> Dict[str, Any]:
-    return {"configurable": {"thread_id": f"orbit-approval:{approval_id}"}}
-
-
-class _ApprovalGateState(TypedDict, total=False):
-    approval_payload: Dict[str, Any]
-    decision: Dict[str, Any]
-
-
-class _LLMTurnState(TypedDict, total=False):
-    messages: List[Any]
-    response: Any
-
 
 _LIVE_FILE_PREVIEW_LIMIT = 16000
 
@@ -139,179 +121,86 @@ async def _start_action_approval(
     chat_store: Optional[Any],
     active_interrupts: Optional[Dict[str, Any]],
     active_interrupt_owners: Optional[Dict[str, str]],
-    approval_graph: Optional[Any],
+    approval_thread_id: Optional[str] = None,
     connector_id: Optional[str] = None,
     connector_name: Optional[str] = None,
     approval_context: Optional[Dict[str, Any]] = None,
     execution_checkpoint: Optional[Dict[str, Any]] = None,
 ) -> Optional[tuple[str, asyncio.Future, list[dict[str, Any]]]]:
-    """Create an owner-bound DB approval and persist its LangGraph interrupt."""
-    if (
-        not target_user_id or chat_store is None or active_interrupts is None
-        or active_interrupt_owners is None or approval_graph is None
-    ):
+    """Persist an owner-bound approval and expose a live Python Future gate."""
+    if not target_user_id or chat_store is None or active_interrupts is None or active_interrupt_owners is None:
         return None
-
     request_id = f"appr-{uuid4().hex}"
-    graph_thread_id = f"orbit-approval:{request_id}"
     future = asyncio.get_running_loop().create_future()
     try:
         chat_store.create_approval(
-            approval_id=request_id,
-            user_id=target_user_id,
-            thread_id=graph_thread_id,
-            tool_name=tool_name,
-            connector_id=connector_id,
-            action_summary=decision.action_summary,
-            risk_level=decision.risk_level,
+            approval_id=request_id, user_id=target_user_id, thread_id=approval_thread_id,
+            tool_name=tool_name, connector_id=connector_id,
+            action_summary=decision.action_summary, risk_level=decision.risk_level,
             details={**(decision.details or {}), **(approval_context or {})},
         )
     except Exception as exc:
         print(f"[agent] Approval persistence failed; blocking action: {exc}")
         return None
-
     if execution_checkpoint is not None:
         try:
             checkpoint_payload = dict(execution_checkpoint)
             checkpoint_payload["approval_id"] = request_id
-            checkpoint_payload["approval_engine"] = "langgraph_interrupt_v1"
-            checkpoint_payload["approval_thread_id"] = graph_thread_id
+            checkpoint_payload["approval_engine"] = "python_agent_loop_v1"
             chat_store.save_execution_checkpoint(
-                approval_id=request_id,
-                user_id=target_user_id,
-                payload=checkpoint_payload,
+                approval_id=request_id, user_id=target_user_id, payload=checkpoint_payload,
                 routine_id=(approval_context or {}).get("routine_id"),
                 run_id=(approval_context or {}).get("run_id"),
             )
         except Exception as checkpoint_error:
             try:
                 chat_store.update_approval(
-                    request_id,
-                    status="interrupted",
-                    decision={
-                        "reason": "Orbit could not securely persist this background execution checkpoint. The action was blocked."
-                    },
+                    request_id, status="interrupted",
+                    decision={"action":"interrupted","reason":"Could not persist the approval checkpoint; action blocked."},
                     user_id=target_user_id,
                 )
             except Exception:
                 pass
             print(f"[agent] Durable approval checkpoint failed; blocking action: {checkpoint_error}")
             return None
-
     safe_args = policy_engine.redact_sensitive_data(tool_args)
-    question = {
-        "question": f"Approve action: {decision.action_summary}",
-        "options": decision.options,
-        "is_multi_select": False,
-    }
+    question = {"question":f"Approve action: {decision.action_summary}","options":decision.options,"is_multi_select":False}
     payload = {
-        "interrupt_id": request_id,
-        "request_id": request_id,
-        "is_approval": True,
-        "risk_level": decision.risk_level,
-        "policy_rule": decision.policy_rule,
-        "action_summary": decision.action_summary,
-        "reason": decision.reason,
-        "details": decision.details,
-        "connector_id": connector_id,
-        "connector_name": connector_name,
-        "tool_name": tool_name,
-        "args": safe_args,
-        "questions": [question],
-        "tool_call_id": tool_id,
+        "interrupt_id":request_id,"request_id":request_id,"is_approval":True,
+        "risk_level":decision.risk_level,"policy_rule":decision.policy_rule,
+        "action_summary":decision.action_summary,"reason":decision.reason,
+        "details":decision.details,"connector_id":connector_id,
+        "connector_name":connector_name,"tool_name":tool_name,"args":safe_args,
+        "questions":[question],"tool_call_id":tool_id,
     }
-
-    try:
-        paused_state = await approval_graph.ainvoke(
-            {"approval_payload": payload},
-            config=_approval_graph_config(request_id),
-            durability="sync",
-        )
-        if not paused_state.get("__interrupt__"):
-            raise RuntimeError("LangGraph approval node did not enter an interrupt state.")
-    except Exception as graph_error:
-        try:
-            chat_store.update_approval(
-                request_id,
-                status="interrupted",
-                decision={"reason": "LangGraph could not persist the approval pause. The action was blocked."},
-                user_id=target_user_id,
-            )
-            if execution_checkpoint is not None:
-                chat_store.update_execution_checkpoint(
-                    request_id,
-                    state="failed",
-                    user_id=target_user_id,
-                    error=f"LangGraph approval pause failed: {str(graph_error)[:500]}",
-                )
-        except Exception:
-            pass
-        print(f"[agent] LangGraph approval pause failed; blocking action: {graph_error}")
-        return None
-
-    active_interrupts[request_id] = future
-    active_interrupts[tool_id] = future
-    active_interrupt_owners[request_id] = target_user_id
-    return request_id, future, [
-        {"type": "interrupt", "data": payload},
-        {"type": "ask_question", "data": payload},
-    ]
+    active_interrupts[request_id]=future
+    active_interrupts[tool_id]=future
+    active_interrupt_owners[request_id]=str(target_user_id)
+    return request_id,future,[{"type":"interrupt","data":payload},{"type":"ask_question","data":payload}]
 
 
 async def _await_action_approval(
-    request_id: str,
-    future: asyncio.Future,
-    tool_id: str,
+    request_id: str, future: asyncio.Future, tool_id: str,
     active_interrupts: Dict[str, Any],
     active_interrupt_owners: Optional[Dict[str, str]],
-    approval_graph: Optional[Any],
     timeout_seconds: float = 300.0,
 ) -> Dict[str, Any]:
-    """Wait for the UI response and resume the exact persisted LangGraph thread."""
+    """Await a live Python approval Future and fail closed on timeout/invalid decisions."""
     try:
         try:
-            raw_decision = await asyncio.wait_for(
-                asyncio.shield(future),
-                timeout=max(1.0, float(timeout_seconds)),
-            )
-            decision = raw_decision if isinstance(raw_decision, dict) else {
-                "action": "decline",
-                "reason": "The approval response was invalid.",
-            }
+            result=await asyncio.wait_for(asyncio.shield(future),timeout=max(1.0,float(timeout_seconds)))
+            return result if isinstance(result,dict) else {"action":"decline","reason":"Invalid approval response; action blocked."}
         except asyncio.TimeoutError:
-            decision = {
-                "action": "decline",
-                "reason": f"Approval timed out after {max(1, int(timeout_seconds // 60))} minutes.",
-            }
+            return {"action":"decline","reason":f"Approval timed out after {max(1,int(timeout_seconds//60))} minutes."}
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            decision = {"action": "decline", "reason": str(exc)}
-
-        if approval_graph is None:
-            return {
-                "action": "decline",
-                "reason": "The durable LangGraph approval runtime is unavailable.",
-            }
-        try:
-            resumed_state = await approval_graph.ainvoke(
-                Command(resume=decision),
-                config=_approval_graph_config(request_id),
-                durability="sync",
-            )
-            resolved = resumed_state.get("decision")
-            if not isinstance(resolved, dict):
-                raise RuntimeError("LangGraph did not return a validated approval decision.")
-            return resolved
-        except Exception as graph_error:
-            print(f"[agent] LangGraph approval resume failed; blocking action: {graph_error}")
-            return {
-                "action": "decline",
-                "reason": "The approval could not be safely resumed by LangGraph. The action was blocked.",
-            }
+            return {"action":"decline","reason":str(exc)}
     finally:
-        active_interrupts.pop(request_id, None)
-        active_interrupts.pop(tool_id, None)
+        active_interrupts.pop(request_id,None)
+        active_interrupts.pop(tool_id,None)
         if active_interrupt_owners is not None:
-            active_interrupt_owners.pop(request_id, None)
+            active_interrupt_owners.pop(request_id,None)
 
 
 def _restore_checkpoint_tool_call(
@@ -700,9 +589,8 @@ def get_dynamic_system_prompt(base_prompt: str = SYSTEM_PROMPT) -> str:
 
 class ReActAgent:
     """
-    A LangGraph-based ReAct agent that automatically rotates across multiple
-    API keys, base URLs, and model lists in a round-robin fashion,
-    with full support for token-level streaming.
+    A Python ReAct agent that rotates across API keys, base URLs, and models
+    while supporting token-level streaming.
     """
 
     def __init__(
@@ -711,9 +599,7 @@ class ReActAgent:
         tools: Optional[List[Any]] = None,
         system_prompt: str = SYSTEM_PROMPT,
         enable_failover: bool = True,
-        checkpointer: Optional[Any] = None,
         memory_store: Optional[Any] = None,
-        approval_checkpointer: Optional[Any] = None,
     ):
         self.provider_manager = provider_manager
         # Filter out get_current_time tool so agent relies on system prompt clock
@@ -722,292 +608,8 @@ class ReActAgent:
         self.tools_by_name = {tool.name: tool for tool in self.tools}
         self.system_prompt = system_prompt
         self.enable_failover = enable_failover
-        self.checkpointer = checkpointer
         self.memory_store = memory_store
-        self.approval_checkpointer = approval_checkpointer
 
-        # Compile the agent graph and the independently persisted approval graph.
-        self.graph = self._build_graph()
-        self.approval_graph = self._build_approval_graph() if approval_checkpointer else None
-
-    def _call_llm(self, messages: List[BaseMessage]):
-        """
-        Calls the LLM using the next provider in the round-robin cycle.
-        If failover is enabled and a provider fails (e.g. rate limit / network error),
-        it automatically attempts the next provider in the pool.
-        """
-        max_attempts = self.provider_manager.get_provider_count() if self.enable_failover else 1
-        last_error = None
-
-        for attempt in range(max_attempts):
-            llm, provider, req_num = self.provider_manager.get_next_llm()
-            llm_with_tools = llm.bind_tools(self.tools)
-
-            print(f"\n{'='*75}")
-            print(f"🔄 [Round-Robin LLM Call #{req_num}]")
-            print(f"   Provider : {provider.name}")
-            print(f"   Base URL : {provider.base_url or 'https://api.openai.com/v1 (default OpenAI)'}")
-            print(f"   Model    : {llm.model_name}")
-            print(f"   API Key  : {provider.masked_key()}")
-            print(f"{'='*75}")
-
-            try:
-                response = llm_with_tools.invoke(messages)
-                return response
-            except Exception as e:
-                print(f"❌ [Error] Provider '{provider.name}' failed with: {e}")
-                last_error = e
-                if attempt < max_attempts - 1:
-                    print(f"⚠️ Switching to next provider in pool ({attempt + 2}/{max_attempts})...")
-                    continue
-                else:
-                    print("🚫 All available providers in the pool failed.")
-                    raise last_error
-
-    def _agent_node(self, state: MessagesState):
-        """
-        Agent node in the graph:
-        Ensures system prompt is present, calls the LLM with round-robin rotation,
-        and returns the resulting message.
-        """
-        messages = state["messages"]
-
-        if not messages or not isinstance(messages[0], SystemMessage):
-            full_messages = [SystemMessage(content=get_dynamic_system_prompt(self.system_prompt))] + list(messages)
-        else:
-            sys_content = messages[0].content
-            if "### Current Date & Time (Real-Time System Clock):" not in sys_content:
-                sys_content = get_dynamic_system_prompt(sys_content)
-            full_messages = [SystemMessage(content=sys_content)] + list(messages[1:])
-
-        response = self._call_llm(full_messages)
-        return {"messages": [response]}
-
-    def _build_graph(self):
-        """
-        Constructs the ReAct StateGraph:
-        - START -> agent node
-        - agent node -> conditional edge (tools_condition):
-            - if tool calls present -> tools node
-            - if no tool calls -> END
-        - tools node -> agent node (loop back to reason over observations)
-        """
-        workflow = StateGraph(MessagesState)
-
-        # 1. Add Nodes
-        workflow.add_node(
-            "agent",
-            self._agent_node,
-            retry_policy=RetryPolicy(
-                max_attempts=3,
-                initial_interval=1.0,
-                backoff_factor=2.0,
-                max_interval=8.0,
-                jitter=False,
-                retry_on=_is_retryable_provider_error,
-            ),
-        )
-        workflow.add_node("tools", ToolNode(self.tools))
-
-        # 2. Add Edges
-        workflow.add_edge(START, "agent")
-        workflow.add_conditional_edges(
-            "agent",
-            tools_condition,
-        )
-        workflow.add_edge("tools", "agent")
-
-        raw_store = None
-        if self.memory_store is not None:
-            raw_store = getattr(self.memory_store, "store", self.memory_store)
-
-        compile_kwargs = {}
-        if self.checkpointer:
-            compile_kwargs["checkpointer"] = self.checkpointer
-        if raw_store:
-            compile_kwargs["store"] = raw_store
-
-        return workflow.compile(**compile_kwargs)
-
-    def _build_approval_graph(self):
-        """Compile the small, durable human-in-the-loop graph with an async saver."""
-        if self.approval_checkpointer is None:
-            return None
-        workflow = StateGraph(_ApprovalGateState)
-        workflow.add_node("approval_gate", _approval_gate_node)
-        workflow.add_edge(START, "approval_gate")
-        workflow.add_edge("approval_gate", END)
-        return workflow.compile(checkpointer=self.approval_checkpointer)
-
-    def configure_approval_checkpointer(self, checkpointer: Optional[Any]) -> None:
-        """Attach the runtime's async PostgreSQL saver after application startup."""
-        self.approval_checkpointer = checkpointer
-        self.approval_graph = self._build_approval_graph() if checkpointer else None
-
-    async def resume_approval_gate(self, approval_id: str, decision: Dict[str, Any]) -> Dict[str, Any]:
-        """Resume a persisted LangGraph approval interrupt after owner validation."""
-        if self.approval_graph is None:
-            raise RuntimeError("The LangGraph approval checkpointer is unavailable.")
-        state = await self.approval_graph.ainvoke(
-            Command(resume=decision),
-            config=_approval_graph_config(approval_id),
-            durability="sync",
-        )
-        resolved = state.get("decision")
-        if not isinstance(resolved, dict):
-            raise RuntimeError("The approval graph did not return a validated decision.")
-        return resolved
-
-    def get_state(self, config: Dict[str, Any]) -> Any:
-        """Get the StateSnapshot for a given config (thread_id and optional checkpoint_id)."""
-        return self.graph.get_state(config)
-
-    def get_state_history(self, config: Dict[str, Any]) -> List[Any]:
-        """
-        Get the full history of checkpoints for a thread as StateSnapshot objects,
-        ordered chronologically with the most recent checkpoint first.
-        """
-        return list(self.graph.get_state_history(config))
-
-    def update_state(
-        self,
-        config: Dict[str, Any],
-        values: Dict[str, Any],
-        as_node: Optional[str] = None,
-    ) -> Any:
-        """
-        Update the graph state at a checkpoint.
-        Creates a new checkpoint with the updated values.
-        """
-        return self.graph.update_state(config, values, as_node=as_node)
-
-    def replay(self, thread_id: str, checkpoint_id: str) -> Dict[str, Any]:
-        """
-        Time travel / replay: Re-executes steps from a prior checkpoint.
-        Nodes before the checkpoint are skipped; nodes after re-execute.
-        """
-        config = {
-            "configurable": {
-                "thread_id": thread_id,
-                "checkpoint_id": checkpoint_id,
-            }
-        }
-        final_state = self.graph.invoke(None, config=config)
-        last_message = final_state["messages"][-1]
-        return {
-            "response": last_message.content,
-            "messages": final_state["messages"],
-        }
-
-    def stream_events(
-        self,
-        inputs: Any,
-        config: Optional[Dict[str, Any]] = None,
-        version: str = "v3",
-        durability: Optional[str] = None,
-        transformers: Optional[List[Any]] = None,
-    ):
-        """
-        Stream runs with LangGraph typed projections for messages, values, subgraphs.
-        Version defaults to 'v3' as recommended in the documentation.
-        """
-        kwargs: Dict[str, Any] = {"version": version}
-        if durability:
-            kwargs["durability"] = durability
-        if transformers:
-            kwargs["transformers"] = transformers
-        return self.graph.stream_events(inputs, config=config, **kwargs)
-
-    async def astream_events(
-        self,
-        inputs: Any,
-        config: Optional[Dict[str, Any]] = None,
-        version: str = "v3",
-        durability: Optional[str] = None,
-        transformers: Optional[List[Any]] = None,
-    ):
-        """
-        Async event streaming with typed projections for messages, values, subgraphs.
-        Version defaults to 'v3'.
-        """
-        kwargs: Dict[str, Any] = {"version": version}
-        if durability:
-            kwargs["durability"] = durability
-        if transformers:
-            kwargs["transformers"] = transformers
-        return self.graph.astream_events(inputs, config=config, **kwargs)
-
-    def get_thread_history(self, thread_id: str) -> List[Dict[str, Any]]:
-        if not self.checkpointer:
-            return []
-        snapshot = self.graph.get_state(
-            {"configurable": {"thread_id": thread_id}}
-        )
-        history: List[Dict[str, Any]] = []
-        for message in snapshot.values.get("messages", []):
-            if isinstance(message, HumanMessage):
-                history.append({"role": "user", "content": message.content})
-            elif isinstance(message, AIMessage):
-                history.append({"role": "assistant", "content": message.content})
-        return history
-
-    def save_user_checkpoint(self, thread_id: str, user_query: Any) -> None:
-        if not self.checkpointer:
-            return
-        self.graph.update_state(
-            {"configurable": {"thread_id": thread_id}},
-            {"messages": [HumanMessage(content=user_query)]},
-        )
-
-    def save_assistant_checkpoint(
-        self, thread_id: str, assistant_response: str
-    ) -> None:
-        if not self.checkpointer:
-            return
-        self.graph.update_state(
-            {"configurable": {"thread_id": thread_id}},
-            {"messages": [AIMessage(content=assistant_response)]},
-        )
-
-    def replace_thread_history(
-        self, thread_id: str, history: List[Dict[str, Any]]
-    ) -> None:
-        if not self.checkpointer:
-            return
-        self.checkpointer.delete_thread(thread_id)
-        messages: List[BaseMessage] = [
-            HumanMessage(content=item["content"])
-            if item["role"] == "user"
-            else AIMessage(content=item["content"])
-            for item in history
-            if item["role"] in {"user", "assistant"}
-        ]
-        if messages:
-            self.graph.update_state(
-                {"configurable": {"thread_id": thread_id}},
-                {"messages": messages},
-            )
-
-    def run(
-        self, user_query: str, thread_id: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """
-        Helper method to run a single user query through the agent.
-        """
-        inputs = {"messages": [("user", user_query)]}
-        print(f"\n🧑 User Query: \"{user_query}\"")
-        config = None
-        if self.checkpointer:
-            config = {
-                "configurable": {"thread_id": thread_id or str(uuid4())}
-            }
-        final_state = self.graph.invoke(inputs, config=config)
-        last_message = final_state["messages"][-1]
-        print(f"\n🤖 Agent Response:\n{last_message.content}\n")
-        return {
-            "response": last_message.content,
-            "messages": final_state["messages"],
-        }
 
     async def astream_run(
         self,
@@ -1686,11 +1288,13 @@ class ReActAgent:
                     turn_retry_limit = max(3, max_attempts + 2)
                     turn_result: Dict[str, Any] = {"gathered": None}
 
-                    async def _stream_llm_turn(state: _LLMTurnState) -> Dict[str, Any]:
+                    turn_event_queue: asyncio.Queue = asyncio.Queue()
+
+                    async def _stream_llm_turn(state: Dict[str, Any]) -> Dict[str, Any]:
                         nonlocal llm, provider, req_num, llm_with_tools
                         nonlocal turn_attempt, turn_emitted_tokens, final_answer_text
                         turn_attempt += 1
-                        writer = get_stream_writer()
+                        writer = turn_event_queue.put_nowait
 
                         if turn_attempt > 1:
                             if self.enable_failover and target_provider_index is None:
@@ -1879,36 +1483,25 @@ class ReActAgent:
                             return _is_rate_limit_error(error) and turn_attempt < 3
                         return _is_retryable_provider_error(error)
 
-                    turn_workflow = StateGraph(_LLMTurnState)
-                    turn_workflow.add_node(
-                        "llm",
-                        _stream_llm_turn,
-                        retry_policy=RetryPolicy(
-                            max_attempts=turn_retry_limit,
-                            initial_interval=1.5,
-                            backoff_factor=2.0,
-                            max_interval=10.0,
-                            jitter=False,
-                            retry_on=_retry_llm_turn,
-                        ),
-                    )
-                    turn_workflow.add_edge(START, "llm")
-                    turn_workflow.add_edge("llm", END)
-                    turn_graph = turn_workflow.compile()
-
-                    try:
-                        async for graph_event in turn_graph.astream(
-                            {"messages": messages},
-                            stream_mode="custom",
-                        ):
-                            if isinstance(graph_event, dict):
-                                yield graph_event
-                    except Exception as error:
-                        yield {
-                            "type": "error",
-                            "data": {"error": f"LLM error from {provider.name}: {str(error)}"},
-                        }
-                        return
+                    # Run one LLM turn in plain Python while forwarding live events.
+                    while turn_attempt < turn_retry_limit:
+                        turn_event_queue = asyncio.Queue()
+                        turn_task = asyncio.create_task(_stream_llm_turn({"messages": messages}))
+                        try:
+                            while not turn_task.done() or not turn_event_queue.empty():
+                                try:
+                                    turn_event = await asyncio.wait_for(turn_event_queue.get(), timeout=0.1)
+                                except asyncio.TimeoutError:
+                                    continue
+                                if isinstance(turn_event, dict):
+                                    yield turn_event
+                            await turn_task
+                            break
+                        except Exception as error:
+                            if not _retry_llm_turn(error):
+                                yield {"type":"error","data":{"error":f"LLM error from {provider.name}: {str(error)}"}}
+                                return
+                            await asyncio.sleep(min(1.5 * (2 ** max(0, turn_attempt - 1)), 10.0))
                     gathered = turn_result.get("gathered")
 
                 if not gathered:
@@ -2219,7 +1812,7 @@ class ReActAgent:
                                         active_interrupts=active_interrupts,
                                         active_interrupt_owners=active_interrupt_owners,
                                         approval_context=approval_context,
-                                        approval_graph=self.approval_graph,
+                                        approval_thread_id=thread_id,
                                         execution_checkpoint=build_execution_checkpoint(
                                             tool_name=tool_name,
                                             bound_tool_name=tool_name,
@@ -2238,7 +1831,7 @@ class ReActAgent:
                                         user_decision = await _await_action_approval(
                                             request_id, future, tool_id, active_interrupts, active_interrupt_owners,
                                             timeout_seconds=approval_timeout_seconds,
-                                            approval_graph=self.approval_graph,
+                                            
                                         )
                                         is_approved, _, session_allow = policy_engine.parse_action_approval(
                                             user_decision, p_dec.risk_level
@@ -2308,7 +1901,7 @@ class ReActAgent:
                                         active_interrupts=active_interrupts,
                                         active_interrupt_owners=active_interrupt_owners,
                                         approval_context=approval_context,
-                                        approval_graph=self.approval_graph,
+                                        approval_thread_id=thread_id,
                                     )
                                     if approval is None:
                                         tool_result = "Blocked: this action requires explicit approval, but a secure approval session is unavailable."
@@ -2319,7 +1912,7 @@ class ReActAgent:
                                         user_decision = await _await_action_approval(
                                             request_id, future, tool_id, active_interrupts, active_interrupt_owners,
                                             timeout_seconds=approval_timeout_seconds,
-                                            approval_graph=self.approval_graph,
+                                            
                                         )
                                         is_approved, _, session_allow = policy_engine.parse_action_approval(
                                             user_decision, p_dec.risk_level
@@ -2423,7 +2016,7 @@ class ReActAgent:
                                     active_interrupts=active_interrupts,
                                     active_interrupt_owners=active_interrupt_owners,
                                     approval_context=approval_context,
-                                        approval_graph=self.approval_graph,
+                                        approval_thread_id=thread_id,
                                     connector_id=conn.get("id"),
                                     connector_name=conn.get("name"),
                                     execution_checkpoint=build_execution_checkpoint(
@@ -2446,7 +2039,7 @@ class ReActAgent:
                                     user_decision = await _await_action_approval(
                                         request_id, future, tool_id, active_interrupts, active_interrupt_owners,
                                         timeout_seconds=approval_timeout_seconds,
-                                            approval_graph=self.approval_graph,
+                                            
                                     )
                                     is_approved, always_allow, session_allow = policy_engine.parse_action_approval(
                                         user_decision, p_dec.risk_level
