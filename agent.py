@@ -14,6 +14,7 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 from langchain_core.messages import (
+    BaseMessage,
     AIMessage,
     HumanMessage,
     SystemMessage,
