@@ -1684,7 +1684,7 @@ class ProactiveEngine:
         self._running = False
         self._ticker_task: Optional[asyncio.Task] = None
         self._event_worker_task: Optional[asyncio.Task] = None
-        self._approval_recovery_task: Optional[asyncio.Task] = None
+        self._execution_recovery_task: Optional[asyncio.Task] = None
         self._event_wake = asyncio.Event()
 
     def start(self) -> None:
@@ -1697,7 +1697,7 @@ class ProactiveEngine:
             self.store.recover_inbox_events()
             self._ticker_task = loop.create_task(self._ticker_loop())
             self._event_worker_task = loop.create_task(self._event_worker_loop())
-            self._approval_recovery_task = loop.create_task(self._recover_approval_checkpoints())
+            self._execution_recovery_task = loop.create_task(self._recover_interrupted_execution_checkpoints())
             self._event_wake.set()
             logger.info("Orbit ProactiveEngine background scheduler started.")
         except RuntimeError:
@@ -1720,17 +1720,17 @@ class ProactiveEngine:
             except asyncio.CancelledError:
                 pass
             self._event_worker_task = None
-        if self._approval_recovery_task:
-            self._approval_recovery_task.cancel()
+        if self._execution_recovery_task:
+            self._execution_recovery_task.cancel()
             try:
-                await self._approval_recovery_task
+                await self._execution_recovery_task
             except asyncio.CancelledError:
                 pass
-            self._approval_recovery_task = None
+            self._execution_recovery_task = None
         logger.info("Orbit ProactiveEngine background scheduler stopped.")
 
-    async def _recover_approval_checkpoints(self) -> None:
-        """Restore approved routine executions and quarantine uncertain side effects after restart."""
+    async def _recover_interrupted_execution_checkpoints(self) -> None:
+        """Quarantine uncertain side effects after restart; never resume an interrupted agent turn."""
         if not self.chat_store:
             return
         try:
@@ -1775,104 +1775,6 @@ class ProactiveEngine:
                     )
             except Exception as notify_error:
                 logger.warning("Could not notify about uncertain approval outcome: %s", notify_error)
-
-        ready = self.chat_store.list_ready_execution_checkpoints(limit=500)
-        for checkpoint in ready:
-            approval_id = str(checkpoint.get("approval_id") or "")
-            if approval_id:
-                asyncio.create_task(self.resume_approval_checkpoint(approval_id))
-
-    async def resume_approval_checkpoint(self, approval_id: str) -> Dict[str, Any]:
-        """Claim and resume one approved/rejected routine from its encrypted saved agent state."""
-        if not self.chat_store:
-            return {"status": "error", "error": "The chat store is unavailable."}
-        checkpoint = self.chat_store.claim_execution_checkpoint(approval_id)
-        if not checkpoint:
-            return {"status": "skipped", "reason": "Checkpoint is not ready or is already claimed."}
-        approval = self.chat_store.get_approval(approval_id)
-        if not approval or str(approval.get("user_id") or "") != str(checkpoint.get("user_id") or ""):
-            self.chat_store.update_execution_checkpoint(
-                approval_id,
-                state="failed",
-                error="Approval owner could not be verified during recovery.",
-            )
-            return {"status": "failed", "error": "Approval owner could not be verified."}
-        routine_id = str(checkpoint.get("routine_id") or "")
-        run_id = str(checkpoint.get("run_id") or "")
-        if not routine_id or not run_id:
-            self.chat_store.update_execution_checkpoint(
-                approval_id,
-                state="failed",
-                error="The checkpoint is missing its owning routine or run.",
-            )
-            return {"status": "failed", "error": "The checkpoint is missing its owning routine or run."}
-        run = self.store.get_run(run_id) or {}
-        try:
-            self._record_run_message(
-                run_id,
-                entry_type="approval",
-                status="approved" if str((approval.get("decision") or {}).get("action") or "").lower() in {"approve", "approved", "allow", "yes", "proceed", "once", "continue"} else "rejected",
-                title="Approval resolved",
-                content=(
-                    "The user approved the original tool action."
-                    if str((approval.get("decision") or {}).get("action") or "").lower() in {"approve", "approved", "allow", "yes", "proceed", "once", "continue"}
-                    else "The user declined the original tool action."
-                ),
-                details={"approval_id": approval_id, "tool_name": approval.get("tool_name")},
-            )
-        except Exception as transcript_error:
-            logger.warning("Could not record durable approval resolution: %s", transcript_error)
-        if run.get("status") == "completed":
-            self.chat_store.update_execution_checkpoint(
-                approval_id, state="completed", user_id=str(checkpoint.get("user_id") or "")
-            )
-            return {"status": "completed", "run_id": run_id, "reason": "The routine run had already completed."}
-        if run.get("status") in {"failed", "needs_attention"}:
-            self.chat_store.update_execution_checkpoint(
-                approval_id,
-                state="failed",
-                user_id=str(checkpoint.get("user_id") or ""),
-                error="The owning routine run is already in a terminal state.",
-            )
-            return {"status": "failed", "run_id": run_id, "reason": "The owning routine run is already in a terminal state."}
-        resume_decision = approval.get("decision") or {}
-        checkpoint_payload = checkpoint.get("payload") or {}
-        if isinstance(checkpoint_payload, dict) and checkpoint_payload.get("approval_engine") == "langgraph_interrupt_v1":
-            try:
-                resume_gate = getattr(self.agent, "resume_approval_gate", None)
-                if not callable(resume_gate):
-                    raise RuntimeError("The LangGraph approval resume method is unavailable.")
-                resume_decision = await resume_gate(approval_id, resume_decision)
-            except Exception as resume_error:
-                error_message = f"LangGraph approval resume failed; no external action was executed: {resume_error}"
-                self.chat_store.update_execution_checkpoint(
-                    approval_id,
-                    state="failed",
-                    user_id=str(checkpoint.get("user_id") or ""),
-                    error=error_message[:1000],
-                )
-                self.store.update_run_status(
-                    run_id,
-                    status="needs_attention",
-                    error=error_message[:1000],
-                )
-                self._record_run_message(
-                    run_id,
-                    entry_type="error",
-                    status="needs_attention",
-                    title="Approval could not be resumed",
-                    content="Orbit stopped before executing the approved action because its LangGraph approval checkpoint could not be resumed. Start a new run after reviewing the approval.",
-                    details={"approval_id": approval_id},
-                )
-                return {"status": "needs_attention", "run_id": run_id, "error": error_message}
-
-        return await self.execute_routine_isolated(
-            routine_id,
-            trigger_source=str(run.get("trigger_source") or "schedule"),
-            _existing_run_id=run_id,
-            _resume_checkpoint=checkpoint,
-            _resume_decision=resume_decision,
-        )
 
     async def _event_worker_loop(self) -> None:
         while self._running:
