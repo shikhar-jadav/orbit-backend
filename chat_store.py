@@ -2925,17 +2925,22 @@ class PostgresChatStore:
                 UPDATE agent_execution_checkpoints
                 SET state = 'failed', error = %s, updated_at = %s
                 WHERE state IN (
-                    'waiting_approval', 'approved', 'rejected',
-                    'resuming', 'tool_completed'
+                    'waiting_approval', 'approved', 'rejected', 'resuming'
                 )
                 """,
                 (reason, now),
             )
             cursor = connection.execute(
                 """
-                UPDATE approvals
+                UPDATE approvals AS a
                 SET status = 'interrupted', decision_json = %s, resolved_at = %s
-                WHERE status = 'pending'
+                WHERE a.status IN ('pending', 'approved')
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM agent_execution_checkpoints AS c
+                      WHERE c.approval_id = a.id
+                        AND c.state IN ('tool_executing', 'tool_completed', 'outcome_uncertain')
+                  )
                 """,
                 (decision_json, now),
             )
@@ -3089,37 +3094,6 @@ class PostgresChatStore:
             )
         return True
 
-    def claim_execution_checkpoint(
-        self,
-        approval_id: str,
-        user_id: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """Claim one resumable checkpoint; concurrent workers cannot resume it twice."""
-        with self._connection() as connection:
-            if user_id is None:
-                row = connection.execute(
-                    """
-                    UPDATE agent_execution_checkpoints
-                    SET state = 'resuming', updated_at = %s
-                    WHERE approval_id = %s
-                      AND state IN ('approved', 'rejected', 'tool_completed')
-                    RETURNING approval_id
-                    """,
-                    (_utc_now(), approval_id),
-                ).fetchone()
-            else:
-                row = connection.execute(
-                    """
-                    UPDATE agent_execution_checkpoints
-                    SET state = 'resuming', updated_at = %s
-                    WHERE approval_id = %s AND user_id = %s
-                      AND state IN ('approved', 'rejected', 'tool_completed')
-                    RETURNING approval_id
-                    """,
-                    (_utc_now(), approval_id, user_id),
-                ).fetchone()
-        return self.get_execution_checkpoint(approval_id, user_id) if row else None
-
     def mark_execution_checkpoint_tool_started(
         self, approval_id: str, user_id: Optional[str] = None
     ) -> bool:
@@ -3194,25 +3168,6 @@ class PostgresChatStore:
             },
             allowed_from=["waiting_approval", "approved", "rejected", "resuming", "tool_executing"],
         )
-
-    def list_ready_execution_checkpoints(self, limit: int = 100) -> List[Dict[str, Any]]:
-        with self._connection() as connection:
-            rows = connection.execute(
-                """
-                SELECT approval_id, user_id
-                FROM agent_execution_checkpoints
-                WHERE state IN ('approved', 'rejected', 'tool_completed')
-                ORDER BY updated_at ASC
-                LIMIT %s
-                """,
-                (max(1, min(int(limit), 500)),),
-            ).fetchall()
-        ready = []
-        for row in rows:
-            item = self.get_execution_checkpoint(row["approval_id"], row["user_id"])
-            if item:
-                ready.append(item)
-        return ready
 
     def finish_execution_checkpoints_for_run(
         self,
@@ -3302,7 +3257,7 @@ class PostgresChatStore:
         return len(ids)
 
     def recover_execution_checkpoints(self) -> Dict[str, Any]:
-        """Requeue safe checkpoints and quarantine actions interrupted mid-side-effect."""
+        """Quarantine in-flight side effects and report interrupted runs without replaying them."""
         now = _utc_now()
         uncertain_ids: List[str] = []
         with self._connection() as connection:
@@ -3332,28 +3287,28 @@ class PostgresChatStore:
                         uncertain_ids,
                     ),
                 )
-            connection.execute(
-                """
-                UPDATE agent_execution_checkpoints AS c
-                SET state = CASE WHEN a.status = 'rejected' THEN 'rejected' ELSE 'approved' END,
-                    updated_at = %s
-                FROM approvals AS a
-                WHERE c.approval_id = a.id AND c.state = 'resuming'
-                  AND a.status IN ('approved', 'rejected')
-                """,
-                (now,),
-            )
             uncertain_rows = connection.execute(
                 """
-                SELECT approval_id, user_id, routine_id, run_id
+                SELECT approval_id, user_id, routine_id, run_id, state
                 FROM agent_execution_checkpoints
                 WHERE approval_id = ANY(%s)
                 """,
                 (uncertain_ids or ["__none__"],),
             ).fetchall()
+            interrupted_rows = connection.execute(
+                """
+                SELECT approval_id, user_id, routine_id, run_id, state
+                FROM agent_execution_checkpoints
+                WHERE (
+                    state = 'failed'
+                    AND error LIKE 'Orbit restarted while this approval was unresolved.%'
+                ) OR state = 'tool_completed'
+                ORDER BY updated_at ASC
+                """
+            ).fetchall()
         return {
-            "resumable": len(self.list_ready_execution_checkpoints()),
             "uncertain": [dict(row) for row in uncertain_rows],
+            "interrupted": [dict(row) for row in interrupted_rows],
         }
 
     def create_approval(
