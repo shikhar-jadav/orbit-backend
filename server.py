@@ -7161,7 +7161,6 @@ async def regenerate_chat_endpoint(
                         version["version"],
                     )
                     updated_thread = chat_store.get_thread(request.thread_id, user_id=user_id)
-                    if updated_thread is not None:
                 yield f"data: {json.dumps(event)}\n\n"
                 if event_type in ("interrupt", "ask_question"):
                     yield f": {' ' * 512}\n\n"
