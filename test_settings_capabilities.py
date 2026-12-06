@@ -634,7 +634,7 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
                     "$schema": "https://json-schema.org/draft/2020-12/schema",
                     "$id": "https://example.com/search",
                     "type": "object",
-                    "properties": {"q": {"type": "string", "examples": ["langgraph"]}},
+                    "properties": {"q": {"type": "string", "examples": ["python orchestration"]}},
                 },
                 "readOnlyHint": True,
             },
@@ -688,12 +688,12 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
                         yield FakeChunk(
                             "",
                             [
-                                {"name": "search_docs", "args": {"q": "langgraph"}, "id": "tc1"},
+                                {"name": "search_docs", "args": {"q": "python orchestration"}, "id": "tc1"},
                                 {"name": "approval_tool", "args": {}, "id": "tc2"},
                             ],
                         )
                     else:
-                        yield FakeChunk("Found LangGraph answer.")
+                        yield FakeChunk("Found Python orchestration answer.")
 
             return Bound()
 
@@ -715,7 +715,7 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
     events = [
         ev
         async for ev in test_agent.astream_run(
-            user_query="Search docs for langgraph",
+            user_query="Search docs for python orchestration",
             target_user_id=alice["user_id"],
             chat_store=store,
         )
@@ -742,7 +742,7 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
     assert bound_by_name["approval_tool"]["parameters"]["properties"] == {}
 
     tool_ends = {e["data"]["tool"]: e["data"]["output"] for e in events if e["type"] == "tool_end"}
-    assert tool_ends["search_docs"] == "MCP_OK:search_docs:langgraph"
+    assert tool_ends["search_docs"] == "MCP_OK:search_docs:python orchestration"
     assert "Needs approval" in tool_ends["approval_tool"]
     assert captured["mcp_headers"] == {"X-API-Key": "alice-mcp-secret"}
 
@@ -761,7 +761,7 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
         turn_counter["n"] = 0
         chat_res = client.post("/chat", json={"message": "Use docs MCP please"})
         assert chat_res.status_code == 200
-        assert "Found LangGraph answer." in chat_res.json()["response"]
+        assert "Found Python orchestration answer." in chat_res.json()["response"]
     finally:
         server.agent = original_agent
         server.provider_manager = original_pm
