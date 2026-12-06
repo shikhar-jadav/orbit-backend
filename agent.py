@@ -1385,7 +1385,7 @@ class ReActAgent:
                                     continue
                                 if isinstance(turn_event, dict):
                                     yield turn_event
-                            await turn_task
+                            turn_result = await turn_task
                             break
                         except Exception as error:
                             if not _retry_llm_turn(error):
