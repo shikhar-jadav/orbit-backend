@@ -152,7 +152,7 @@ class MemoryStoreManager:
         )
 
     def _migrate_previous_store_tables(self) -> None:
-        """Copy old LangGraph Store and legacy memory_store rows into Orbit's table."""
+        """Copy previous store-table and legacy memory_store rows into Orbit's table."""
         connection = self._dedicated_conn
         if connection is None:
             return
