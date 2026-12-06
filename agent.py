@@ -73,17 +73,6 @@ def _extract_partial_json_string(raw_json: str, field_name: str, *, allow_incomp
     return value if isinstance(value, str) else None
 
 
-def _approval_gate_node(state: _ApprovalGateState) -> Dict[str, Any]:
-    """Pause this graph thread until the caller supplies the approval decision."""
-    decision = interrupt(state.get("approval_payload") or {})
-    if not isinstance(decision, dict):
-        decision = {
-            "action": "decline",
-            "reason": "The approval response was invalid; the action was blocked.",
-        }
-    return {"decision": decision}
-
-
 class _PartialLLMStreamError(RuntimeError):
     """A provider failed after output was streamed, so retrying would duplicate output."""
 
