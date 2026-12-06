@@ -45,6 +45,15 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt "pytest>=8" "pytest-asyncio>=0.24"
 
+      - name: Verify MCP adapter remains without LangGraph
+        run: |
+          python - <<'PY'
+          import importlib.util
+
+          assert importlib.util.find_spec("langchain_mcp_adapters") is not None
+          assert importlib.util.find_spec("langgraph") is None, "LangGraph must not be installed"
+          PY
+
       - name: Compile changed backend modules
         run: |
           python -m py_compile \
