@@ -6,7 +6,7 @@ Production-ready backend API service for the Orbit Agent Workspace.
 - **Framework**: FastAPI (Python 3.11)
 - **ASGI Server**: Uvicorn
 - **Database**: Neon Serverless PostgreSQL (`psycopg3`, `psycopg_pool`)
-- **Memory & Graph**: LangGraph Checkpointer, Qdrant Cloud Vector Store
+- **Memory & Retrieval**: PostgreSQL-backed conversation and agent context, Qdrant Cloud Vector Store
 - **Cache & Scheduling**: Upstash Redis, Upstash QStash
 - **Object Storage**: S3-compatible Tigris Storage
 
