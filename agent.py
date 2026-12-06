@@ -54,6 +54,43 @@ class _LLMTurnState(TypedDict, total=False):
     response: Any
 
 
+_LIVE_FILE_PREVIEW_LIMIT = 16000
+
+
+def _extract_partial_json_string(raw_json: str, field_name: str, *, allow_incomplete: bool = False) -> Optional[str]:
+    """Decode a possibly incomplete JSON string field from streamed tool arguments."""
+    if not isinstance(raw_json, str) or not raw_json:
+        return None
+    match = re.search(r'"' + re.escape(field_name) + r'"\s*:\s*"', raw_json)
+    if not match:
+        return None
+
+    start = match.end()
+    escaped = False
+    closing_quote = None
+    for index, char in enumerate(raw_json[start:]):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\":
+            escaped = True
+            continue
+        if char == '"':
+            closing_quote = start + index
+            break
+
+    if closing_quote is None and not allow_incomplete:
+        return None
+    fragment = raw_json[start:closing_quote] if closing_quote is not None else raw_json[start:]
+    if closing_quote is None and fragment.endswith("\\"):
+        fragment = fragment[:-1]
+    try:
+        value = json.loads('"' + fragment + '"')
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
 def _approval_gate_node(state: _ApprovalGateState) -> Dict[str, Any]:
     """Pause this graph thread until the caller supplies the approval decision."""
     decision = interrupt(state.get("approval_payload") or {})
@@ -1697,6 +1734,7 @@ class ReActAgent:
                             self.provider_manager.mark_request_started(provider)
 
                         gathered_response = None
+                        partial_tool_calls: Dict[Any, Dict[str, Any]] = {}
                         request_messages = _normalize_messages_for_provider(
                             list(state.get("messages") or []),
                             provider,
@@ -1707,6 +1745,99 @@ class ReActAgent:
                                     chunk if gathered_response is None
                                     else gathered_response + chunk
                                 )
+
+                                # Tool arguments can take much longer to generate than normal
+                                # assistant text. Surface a workspace file as soon as its name
+                                # is known, then stream a bounded preview while content arrives.
+                                for tool_chunk in (getattr(chunk, "tool_call_chunks", None) or []):
+                                    if not isinstance(tool_chunk, dict):
+                                        continue
+                                    chunk_index = tool_chunk.get("index")
+                                    if chunk_index is None:
+                                        continue
+                                    partial = partial_tool_calls.setdefault(
+                                        chunk_index,
+                                        {
+                                            "name": "",
+                                            "id": "",
+                                            "stream_id": "",
+                                            "raw_args": "",
+                                            "structured_args": {},
+                                            "started": False,
+                                            "preview_sent": 0,
+                                        },
+                                    )
+                                    if tool_chunk.get("name"):
+                                        partial["name"] = str(tool_chunk["name"])
+                                    if tool_chunk.get("id"):
+                                        partial["id"] = str(tool_chunk["id"])
+                                    fragment = tool_chunk.get("args")
+                                    if isinstance(fragment, str):
+                                        partial["raw_args"] += fragment
+                                    elif isinstance(fragment, dict):
+                                        partial["structured_args"].update(fragment)
+
+                                    tool_name = partial["name"]
+                                    structured_args = partial["structured_args"]
+                                    raw_args = partial["raw_args"]
+                                    action = str(
+                                        structured_args.get("action")
+                                        or _extract_partial_json_string(raw_args, "action")
+                                        or ("create" if tool_name in {"create_file", "write_workspace_file"} else "")
+                                    ).lower()
+                                    is_file_write = (
+                                        tool_name == "workspace_files"
+                                        and action in {"create", "replace", "append", "edit"}
+                                    ) or tool_name in {"create_file", "write_workspace_file", "edit_workspace_file"}
+                                    if not is_file_write:
+                                        continue
+
+                                    file_path = str(
+                                        structured_args.get("file_path")
+                                        or structured_args.get("path")
+                                        or _extract_partial_json_string(raw_args, "file_path")
+                                        or _extract_partial_json_string(raw_args, "path")
+                                        or ""
+                                    ).strip()
+                                    if not file_path:
+                                        continue
+
+                                    if not partial["started"]:
+                                        partial["started"] = True
+                                        partial["stream_id"] = (
+                                            partial["id"] or f"orbit-file-stream-{current_turn}-{chunk_index}"
+                                        )
+                                        turn_emitted_tokens = True
+                                        writer({
+                                            "type": "file_creation_started",
+                                            "data": {
+                                                "tool": tool_name,
+                                                "tool_call_id": partial["stream_id"],
+                                                "file_path": file_path,
+                                                "action": action or "create",
+                                            },
+                                        })
+
+                                    preview = structured_args.get("content")
+                                    if not isinstance(preview, str):
+                                        preview = _extract_partial_json_string(
+                                            raw_args, "content", allow_incomplete=True
+                                        )
+                                    if isinstance(preview, str):
+                                        preview = preview[:_LIVE_FILE_PREVIEW_LIMIT]
+                                        sent = int(partial["preview_sent"])
+                                        if len(preview) > sent:
+                                            delta = preview[sent:]
+                                            partial["preview_sent"] = len(preview)
+                                            turn_emitted_tokens = True
+                                            writer({
+                                                "type": "file_content_delta",
+                                                "data": {
+                                                    "tool_call_id": partial["stream_id"],
+                                                    "delta": delta,
+                                                },
+                                            })
+
                                 raw_content = getattr(chunk, "content", "")
                                 token_str = ""
                                 if isinstance(raw_content, str):
