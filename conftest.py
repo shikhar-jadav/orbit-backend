@@ -55,11 +55,6 @@ class MemoryObjectStorage:
         self.objects.update(local)
 
 
-class EmptyCheckpointer:
-    def delete_thread(self, thread_id):
-        return None
-
-
 @pytest.fixture
 def postgres_database():
     with IsolatedPostgresDatabase() as database:
