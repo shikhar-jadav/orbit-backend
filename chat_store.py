@@ -3291,9 +3291,9 @@ class PostgresChatStore:
                 """
                 SELECT approval_id, user_id, routine_id, run_id, state
                 FROM agent_execution_checkpoints
-                WHERE approval_id = ANY(%s)
-                """,
-                (uncertain_ids or ["__none__"],),
+                WHERE state = 'outcome_uncertain'
+                ORDER BY updated_at ASC
+                """
             ).fetchall()
             completed_tool_rows = connection.execute(
                 """
