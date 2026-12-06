@@ -1740,6 +1740,51 @@ class ProactiveEngine:
             logger.error("Durable approval recovery could not initialize: %s", exc, exc_info=True)
             return
 
+        for item in recovery.get("interrupted") or []:
+            run_id = item.get("run_id")
+            routine_id = item.get("routine_id")
+            approval_id = str(item.get("approval_id") or "")
+            tool_already_completed = "tool completed before Orbit restarted" in str(item.get("error") or "")
+            run_message = (
+                "An approved tool action completed, but Orbit restarted before the agent could finish the routine. "
+                "The action was not repeated. Start a new run if more work is needed."
+                if tool_already_completed
+                else "The approval was interrupted by a backend restart. The pending action was not executed. Start a new run to try again."
+            )
+            if run_id:
+                self.store.update_run_status(
+                    str(run_id),
+                    status="interrupted",
+                    error=run_message,
+                )
+                self._record_run_message(
+                    str(run_id),
+                    entry_type="status",
+                    status="interrupted",
+                    title="Routine interrupted",
+                    content=run_message,
+                    details={"approval_id": approval_id, "action_executed": tool_already_completed},
+                )
+            try:
+                approval = self.chat_store.get_approval(approval_id)
+                user_id = str((approval or {}).get("user_id") or item.get("user_id") or "")
+                if user_id:
+                    notification = self.store.create_notification(
+                        user_id=user_id,
+                        title="Routine interrupted",
+                        message=run_message,
+                        routine_id=str(routine_id) if routine_id else None,
+                        run_id=str(run_id) if run_id else None,
+                        notification_type="approval_interrupted",
+                        data={"approval_id": approval_id, "action_executed": tool_already_completed},
+                    )
+                    await self.broadcaster.broadcast(
+                        user_id,
+                        {"type": "proactive_notification", "notification": notification},
+                    )
+            except Exception as notify_error:
+                logger.warning("Could not notify about interrupted approval: %s", notify_error)
+
         for item in recovery.get("uncertain") or []:
             run_id = item.get("run_id")
             routine_id = item.get("routine_id")
