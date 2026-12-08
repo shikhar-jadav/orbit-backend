@@ -946,8 +946,8 @@ class ReActAgent:
                             "Always apply the rules and workflows from these user-installed skills when relevant:\n\n"
                             + "\n\n".join(skill_blocks)
                         )
-                except Exception:
-                    pass
+                except Exception as skill_load_error:
+                    print(f"[agent] Personal skills could not be loaded for user {target_user_id}: {skill_load_error}")
 
                 try:
                     import mcp_client
