@@ -577,8 +577,12 @@ from langchain_mcp_adapters.tools import load_mcp_tools
 def _unwrap_mcp_exception(exc: BaseException) -> Tuple[Optional[int], str, Optional[httpx.Response]]:
     """Extract HTTP status code, message, and response from nested ExceptionGroups."""
     stack: List[BaseException] = [exc]
+    seen: set[int] = set()
     while stack:
         cur = stack.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
         if isinstance(cur, BaseExceptionGroup):
             stack.extend(cur.exceptions)
             continue
@@ -588,7 +592,21 @@ def _unwrap_mcp_exception(exc: BaseException) -> Tuple[Optional[int], str, Optio
         if isinstance(cur, httpx.TimeoutException):
             return None, "Timed out while connecting to the MCP server.", None
         if isinstance(cur, httpx.RequestError):
+            cause = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+            if cause is not None:
+                stack.append(cause)
             return None, f"Could not connect: {cur}", None
+
+        # MCP adapter versions do not all wrap transport errors in
+        # httpx.HTTPStatusError. Preserve status attributes and common message forms.
+        status_value = getattr(cur, "status_code", None)
+        if isinstance(status_value, int) and 100 <= status_value <= 599:
+            return status_value, str(cur), getattr(cur, "response", None)
+        message = str(cur)
+        match = re.search(r"(?:HTTP(?:\s+status)?\s*|\b)(4\d\d|5\d\d)(?:\s+[A-Za-z][A-Za-z ]*)?", message, re.IGNORECASE)
+        if match:
+            response = getattr(cur, "response", None)
+            return int(match.group(1)), message, response
         cause = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
         if cause is not None:
             stack.append(cause)
