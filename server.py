@@ -2405,6 +2405,13 @@ async def create_task_endpoint(
         raise HTTPException(status_code=500, detail="Task engine is not initialized.")
 
     user_id = current_user["user_id"]
+    message = request.message.strip()
+    if not message:
+        raise HTTPException(status_code=422, detail="Task message cannot be blank.")
+    if request.thread_id:
+        # A task may only write into the authenticated user's conversation workspace.
+        _require_owned_thread(request.thread_id, current_user)
+
     settings = chat_store.get_settings(user_id=user_id)
     target_model = request.model or settings["model"]
     target_provider_index = (
@@ -2414,7 +2421,7 @@ async def create_task_endpoint(
     )
 
     input_payload = {
-        "message": request.message,
+        "message": message,
         "model": target_model,
         "provider_index": target_provider_index,
         "chat_history": request.chat_history or [],
@@ -2423,7 +2430,9 @@ async def create_task_endpoint(
     task = task_engine.enqueue_task(
         user_id=user_id,
         input_data=input_payload,
-        organization_id=request.organization_id or user_id,
+        # Organization tenancy is not currently user-selectable; never trust
+        # an arbitrary organization_id supplied by the request.
+        organization_id=user_id,
         thread_id=request.thread_id,
         task_type=request.task_type or "chat",
     )
