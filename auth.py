@@ -254,9 +254,20 @@ class LoginRateLimiter:
 
 
 def get_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "").strip()
-    if forwarded:
-        return forwarded.split(",", 1)[0].strip()
+    """Return the peer address unless a trusted proxy is explicitly configured.
+
+    X-Forwarded-For is client-controlled unless the deployment's reverse proxy
+    overwrites it. Enable TRUST_PROXY_HEADERS only behind such a proxy.
+    """
+    trust_proxy = os.getenv("TRUST_PROXY_HEADERS", "").strip().lower() in {
+        "1", "true", "yes",
+    }
+    if trust_proxy:
+        forwarded = request.headers.get("x-forwarded-for", "").strip()
+        if forwarded:
+            candidate = forwarded.split(",", 1)[0].strip()
+            if candidate:
+                return candidate
     if request.client and request.client.host:
         return request.client.host
     return "local"
