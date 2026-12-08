@@ -163,7 +163,8 @@ async def test_streamable_http_init_pagination_and_tool_call(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_per_user_dynamic_registration_isolation():
+async def test_per_user_dynamic_registration_isolation(monkeypatch):
+    _fake_public_dns(monkeypatch)
     calls = []
 
     def handler(request: httpx.Request) -> httpx.Response:
