@@ -960,11 +960,12 @@ def test_mcp_oauth_discovery_and_authentication(isolated_env, monkeypatch):
             "error": None,
         }
 
+    monkeypatch.setenv("ORBIT_PUBLIC_URL", "https://orbit.example")
     monkeypatch.setattr(server.mcp_client, "probe_mcp_server", fake_probe)
 
     async def fake_register(client, registration_endpoint, redirect_uri, client_name="Orbit", user_id=""):
         assert registration_endpoint == "https://mcp.notion.com/register"
-        assert redirect_uri == "http://localhost:8000/settings/personal-connectors/oauth/callback"
+        assert redirect_uri == "https://orbit.example/settings/personal-connectors/oauth/callback"
         assert user_id
         return "test-notion-oauth-client", None
 
