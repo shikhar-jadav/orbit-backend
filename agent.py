@@ -667,7 +667,6 @@ class ReActAgent:
             # capabilities that remain available in every bot session.
             allowed_builtin_names.update({
                 "manage_memory",
-                "manage_routine",
                 "search_available_tools",
                 "tavily_search",
             })
