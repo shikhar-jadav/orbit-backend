@@ -5283,7 +5283,7 @@ async def create_personal_connector(
     adv_payload = dict(body.advanced or {})
     if "oauth_metadata" not in adv_payload:
         try:
-            async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=4.0, follow_redirects=False, trust_env=False) as client:
                 discovered_oauth = await mcp_client.discover_mcp_oauth_metadata(client, mcp_url)
                 if discovered_oauth:
                     adv_payload["oauth_metadata"] = discovered_oauth
