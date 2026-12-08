@@ -239,15 +239,35 @@ _allow_origins = (
     else _default_origins
 )
 
+_allow_origin_regex = os.getenv("ALLOWED_ORIGIN_REGEX", "").strip() or None
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allow_origins,
-    allow_origin_regex=r"^https://orbit-frontend.*\.vercel\.app$",
+    allow_origin_regex=_allow_origin_regex,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-CSRF-Token"],
 )
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+
+@app.middleware("http")
+async def cookie_auth_origin_guard(request: Request, call_next):
+    """Reject cross-site cookie-authenticated writes from untrusted browser origins."""
+    if (
+        request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}
+        and request.cookies.get(auth.COOKIE_NAME)
+        and not request.headers.get("authorization", "").lower().startswith("bearer ")
+    ):
+        origin = request.headers.get("origin")
+        if origin and origin not in _allow_origins:
+            if not _allow_origin_regex or not re.fullmatch(_allow_origin_regex, origin):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Untrusted request origin."},
+                )
+    return await call_next(request)
 
 _performance_logger = logging.getLogger("orbit.performance")
 
