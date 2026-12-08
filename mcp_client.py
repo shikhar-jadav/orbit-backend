@@ -13,9 +13,12 @@ import socket
 import time
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
+from datetime import timedelta
 from urllib.parse import urljoin, urlparse, urlunparse
 
 import httpx
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.tools import load_mcp_tools
 
 
 async def close_shared_mcp_http_client() -> None:
@@ -407,6 +410,146 @@ def _parse_www_authenticate(header: str) -> Dict[str, str]:
 
 
 _DYN_REG_CACHE: Dict[Tuple[str, str, str], Tuple[str, Optional[str]]] = {}
+
+
+async def register_mcp_oauth_client(
+    client: httpx.AsyncClient,
+    registration_endpoint: str,
+    redirect_uri: str,
+    *,
+    client_name: str = "Orbit",
+    user_id: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Register one OAuth client per user/registration endpoint/redirect URI."""
+    owner = str(user_id or "").strip()
+    if not owner:
+        raise ValueError("A user id is required to isolate OAuth client registration.")
+    endpoint = await _validate_mcp_url_target(registration_endpoint, require_https=True)
+    safe_redirect_uri = await _validate_mcp_url_target(redirect_uri, require_https=True)
+    cache_key = (owner, endpoint, safe_redirect_uri)
+    cached = _DYN_REG_CACHE.get(cache_key)
+    if cached:
+        return cached
+
+    payload = {
+        "client_name": str(client_name or "Orbit")[:120],
+        "redirect_uris": [safe_redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+        "application_type": "web",
+    }
+    response = await client.post(
+        endpoint,
+        json=payload,
+        timeout=10.0,
+        follow_redirects=False,
+    )
+    response.raise_for_status()
+    try:
+        data = response.json()
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("OAuth registration endpoint returned invalid JSON.") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("OAuth registration endpoint returned an invalid response.")
+    client_id = str(data.get("client_id") or "").strip()
+    client_secret_value = data.get("client_secret")
+    client_secret = str(client_secret_value).strip() if client_secret_value else None
+    if not client_id:
+        raise RuntimeError("OAuth registration response did not contain a client_id.")
+    result = (client_id, client_secret)
+    _DYN_REG_CACHE[cache_key] = result
+    return result
+
+
+async def exchange_mcp_oauth_code(
+    client: httpx.AsyncClient,
+    *,
+    token_endpoint: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+    client_id: str,
+    client_secret: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Exchange an authorization code using PKCE and a validated token endpoint."""
+    endpoint = await _validate_mcp_url_target(token_endpoint, require_https=True)
+    safe_redirect_uri = await _validate_mcp_url_target(redirect_uri, require_https=True)
+    payload = {
+        "grant_type": "authorization_code",
+        "code": str(code),
+        "redirect_uri": safe_redirect_uri,
+        "code_verifier": str(code_verifier),
+        "client_id": str(client_id),
+    }
+    auth = httpx.BasicAuth(str(client_id), str(client_secret)) if client_secret else None
+    response = await client.post(
+        endpoint,
+        data=payload,
+        auth=auth,
+        timeout=15.0,
+        follow_redirects=False,
+    )
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict) or not data.get("access_token"):
+        raise RuntimeError("OAuth token endpoint did not return an access_token.")
+    return data
+
+
+async def refresh_mcp_oauth_token(
+    client: httpx.AsyncClient,
+    token_endpoint: str,
+    refresh_token: str,
+    client_id: str,
+    client_secret: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Rotate OAuth tokens using a validated HTTPS token endpoint."""
+    endpoint = await _validate_mcp_url_target(token_endpoint, require_https=True)
+    payload = {
+        "grant_type": "refresh_token",
+        "refresh_token": str(refresh_token),
+        "client_id": str(client_id),
+    }
+    auth = httpx.BasicAuth(str(client_id), str(client_secret)) if client_secret else None
+    response = await client.post(
+        endpoint,
+        data=payload,
+        auth=auth,
+        timeout=15.0,
+        follow_redirects=False,
+    )
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict) or not data.get("access_token"):
+        raise RuntimeError("OAuth token endpoint did not return an access_token.")
+    return data
+
+
+async def revoke_mcp_oauth_token(
+    client: httpx.AsyncClient,
+    revocation_endpoint: str,
+    token: str,
+    *,
+    client_id: Optional[str] = None,
+    client_secret: Optional[str] = None,
+) -> None:
+    """Revoke a token without following redirects or contacting private endpoints."""
+    endpoint = await _validate_mcp_url_target(revocation_endpoint, require_https=True)
+    payload = {"token": str(token), "token_type_hint": "access_token"}
+    auth = (
+        httpx.BasicAuth(str(client_id), str(client_secret))
+        if client_id and client_secret
+        else None
+    )
+    response = await client.post(
+        endpoint,
+        data=payload,
+        auth=auth,
+        timeout=10.0,
+        follow_redirects=False,
+    )
+    response.raise_for_status()
 
 
 def generate_pkce_pair() -> Tuple[str, str]:
