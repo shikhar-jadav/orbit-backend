@@ -612,7 +612,27 @@ def _unwrap_mcp_exception(exc: BaseException) -> Tuple[Optional[int], str, Optio
         cause = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
         if cause is not None:
             stack.append(cause)
-    return None, str(exc), None
+    # ExceptionGroup.__str__ omits its children. Preserve concise nested
+    # diagnostics so transport incompatibilities are actionable instead of
+    # collapsing every failure into "unhandled errors in a TaskGroup".
+    details: List[str] = []
+    stack = [exc]
+    seen.clear()
+    while stack and len(details) < 8:
+        cur = stack.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, BaseExceptionGroup):
+            stack.extend(cur.exceptions)
+            continue
+        detail = f"{type(cur).__name__}: {cur}".strip()
+        if detail and detail not in details:
+            details.append(detail[:500])
+        cause = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+        if cause is not None:
+            stack.append(cause)
+    return None, " | ".join(details) or str(exc), None
 
 
 def _build_mcp_connection(
