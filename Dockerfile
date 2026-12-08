@@ -21,6 +21,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=orbit:orbit . .
 
-RUN chown -R orbit:orbit /app /home/orbit\n\nUSER orbit\n\nEXPOSE 8000
+RUN chown -R orbit:orbit /app /home/orbit
+
+USER orbit
+
+EXPOSE 8000
 
 CMD ["sh", "-c", "uvicorn server:app --host 0.0.0.0 --port ${PORT:-8000}"]
