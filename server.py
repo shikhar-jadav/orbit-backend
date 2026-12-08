@@ -6703,33 +6703,41 @@ async def chat_stream_endpoint(
                 )
                 if not (is_approve or is_decline):
                     raise HTTPException(status_code=422, detail="Choose Approve once or Decline.")
-                if (
-                    is_approve
-                    and not is_decline
-                    and resume_val.get("always_allow")
-                    and approval.get("risk_level") != "critical"
-                    and approval.get("connector_id")
-                    and resume_val.get("connector_id") == approval.get("connector_id")
-                    and resume_val.get("tool_name") == approval.get("tool_name")
-                ):
-                    existing = chat_store.get_personal_connector(
-                        current_user["user_id"], approval["connector_id"]
-                    )
-                    if existing:
-                        permissions = dict(existing.get("tool_permissions") or {})
-                        permissions[approval["tool_name"]] = "allow"
-                        chat_store.update_personal_connector(
-                            current_user["user_id"], approval["connector_id"],
-                            tool_permissions=permissions,
-                        )
+                # The dedicated /chat/interrupt endpoint applies "Always allow"
+                # at the correct account/Bot/routine scope. This legacy stream-resume
+                # path must never widen account permissions globally.
                 if approval.get("risk_level") == "critical":
                     resume_val["always_allow"] = False
-                chat_store.update_approval(
-                    str(int_id),
-                    status="rejected" if is_decline else "approved",
-                    decision=resume_val,
-                    user_id=current_user["user_id"],
+                else:
+                    resume_val["always_allow"] = False
+
+                if approval.get("status") != "pending":
+                    raise HTTPException(status_code=409, detail="This approval has already been resolved.")
+                checkpoint = chat_store.get_execution_checkpoint(
+                    str(int_id), user_id=current_user["user_id"]
                 )
+                if checkpoint and checkpoint.get("state") != "waiting_approval":
+                    raise HTTPException(status_code=409, detail="This approval is already being processed.")
+
+                resume_val["action"] = "decline" if is_decline else "approve"
+                resolution_status = "rejected" if is_decline else "approved"
+                resolved = (
+                    chat_store.resolve_approval_checkpoint(
+                        str(int_id),
+                        user_id=current_user["user_id"],
+                        status=resolution_status,
+                        decision=resume_val,
+                    )
+                    if checkpoint
+                    else chat_store.update_approval(
+                        str(int_id),
+                        status=resolution_status,
+                        decision=resume_val,
+                        user_id=current_user["user_id"],
+                    )
+                )
+                if not resolved:
+                    raise HTTPException(status_code=409, detail="This approval was already resolved by another request.")
             fut.set_result(resume_val)
             if int_id:
                 ACTIVE_CHAT_INTERRUPT_OWNERS.pop(str(int_id), None)
