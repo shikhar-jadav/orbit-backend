@@ -595,7 +595,9 @@ def _unwrap_mcp_exception(exc: BaseException) -> Tuple[Optional[int], str, Optio
             cause = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
             if cause is not None:
                 stack.append(cause)
-            return None, f"Could not connect: {cur}", None
+            # Continue walking nested causes: MCP adapters sometimes wrap HTTP
+            # status failures in a RequestError/ExceptionGroup.
+            continue
 
         # MCP adapter versions do not all wrap transport errors in
         # httpx.HTTPStatusError. Preserve status attributes and common message forms.
