@@ -678,7 +678,15 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
         is_connected=True,
     )
 
-    captured: dict[str, Any] = {"messages": None, "bound_tools": [], "mcp_headers": None}
+    saved_connector = store.get_personal_connector(alice["user_id"], store.get_personal_connectors(alice["user_id"])[0]["id"])
+    assert saved_connector["tool_permissions"]["approval_tool"] == "approval"
+
+    captured: dict[str, Any] = {
+        "messages": None,
+        "bound_tools": [],
+        "mcp_headers": None,
+        "policy_decisions": [],
+    }
 
     class FakeChunk:
         def __init__(self, content="", tool_calls=None):
@@ -727,6 +735,22 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
         return f"MCP_OK:{tool_name}:{arguments.get('q')}"
 
     monkeypatch.setattr(mcp_client, "call_mcp_tool", fake_call_mcp)
+
+    import policy_engine
+    real_evaluate_policy = policy_engine.evaluate_policy
+
+    def capture_policy_decision(*args, **kwargs):
+        decision = real_evaluate_policy(*args, **kwargs)
+        captured["policy_decisions"].append({
+            "tool_name": kwargs.get("tool_name"),
+            "connector_info": kwargs.get("connector_info"),
+            "requires_approval": decision.requires_approval,
+            "blocked": decision.blocked,
+            "policy_rule": decision.policy_rule,
+        })
+        return decision
+
+    monkeypatch.setattr(policy_engine, "evaluate_policy", capture_policy_decision)
 
     from agent import ReActAgent
 
@@ -783,6 +807,12 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
     assert "search_docs" in bound_by_name
     assert "approval_tool" in bound_by_name
     assert "blocked_tool" not in bound_by_name
+    approval_decision = next(
+        item for item in captured["policy_decisions"]
+        if item["connector_info"] and item["connector_info"].get("raw_name") == "approval_tool"
+    )
+    assert approval_decision["connector_info"]["tool_permissions"]["approval_tool"] == "approval"
+    assert approval_decision["requires_approval"] is True, approval_decision
     # JSON schema sanitizer must strip unsupported $schema / $id / examples & normalize empty object
     assert "$schema" not in bound_by_name["search_docs"]["parameters"]
     assert "$id" not in bound_by_name["search_docs"]["parameters"]
