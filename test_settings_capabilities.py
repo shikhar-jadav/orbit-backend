@@ -731,14 +731,32 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
     from agent import ReActAgent
 
     test_agent = ReActAgent(provider_manager=manager, tools=[])
-    events = [
-        ev
-        async for ev in test_agent.astream_run(
-            user_query="Search docs for python orchestration",
-            target_user_id=alice["user_id"],
-            chat_store=store,
-        )
-    ]
+    active_interrupts: dict[str, asyncio.Future] = {}
+    active_interrupt_owners: dict[str, str] = {}
+    events = []
+    approval_id = None
+    async for ev in test_agent.astream_run(
+        user_query="Search docs for python orchestration",
+        target_user_id=alice["user_id"],
+        chat_store=store,
+        active_interrupts=active_interrupts,
+        active_interrupt_owners=active_interrupt_owners,
+    ):
+        events.append(ev)
+        if ev.get("type") == "interrupt":
+            approval_id = ev["data"]["interrupt_id"]
+            pending = active_interrupts[approval_id]
+            pending.set_result({
+                "action": "approve",
+                "selected_titles": ["Allow once (Recommended)"],
+                "always_allow": False,
+            })
+
+    assert approval_id
+    assert active_interrupt_owners == {}
+    checkpoint = store.get_execution_checkpoint(approval_id, user_id=alice["user_id"])
+    assert checkpoint is not None
+    assert checkpoint["state"] == "tool_completed"
 
     sys_prompt = captured["messages"][0].content
     assert "ALICE_SECRET_DIRECTIVE" in sys_prompt
