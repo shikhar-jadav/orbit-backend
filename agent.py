@@ -1181,8 +1181,6 @@ class ReActAgent:
                 connector_name: Optional[str] = None,
             ) -> Optional[Dict[str, Any]]:
                 """Save an audit/uncertain-outcome marker, never a resumable transcript."""
-                if not approval_context or not approval_context.get("background_run"):
-                    return None
                 return {
                     "schema_version": 1,
                     "approval_engine": "python_agent_loop_v1",
