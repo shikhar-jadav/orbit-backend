@@ -1131,7 +1131,8 @@ async def test_chat_stream_interrupt_pause_and_resume_same_loop(isolated_env, mo
     fut = active_interrupts[interrupt_captured]
     assert not fut.done()
 
-    # Resolve the persisted approval record as the HTTP endpoint would.
+    # Exercise the legacy chat-stream resume path. It must atomically resolve the
+    # approval checkpoint and must not widen the account connector permission.
     decision = {
         "action": "approve",
         "always_allow": True,
@@ -1140,16 +1141,19 @@ async def test_chat_stream_interrupt_pause_and_resume_same_loop(isolated_env, mo
         "connector_id": conn["id"],
         "tool_name": "delete_db",
     }
-    resolved = store.resolve_approval_checkpoint(
-        interrupt_captured,
-        user_id=user_id,
-        status="approved",
-        decision=decision,
+    resume_response = await server.chat_stream_endpoint(
+        server.ChatRequest(
+            message="",
+            interrupt_id=interrupt_captured,
+            resume=decision,
+        ),
+        current_user=user,
     )
-    assert resolved is not None
-    assert resolved["execution_state"] == "approved"
-    assert store.get_execution_checkpoint(interrupt_captured, user_id=user_id)["state"] == "approved"
-    fut.set_result(decision)
+    assert resume_response.status_code == 200
+    assert store.get_execution_checkpoint(
+        interrupt_captured, user_id=user_id
+    )["state"] == "approved"
+    assert fut.done()
 
     # Await completion of the stream
     await asyncio.wait_for(task, timeout=5.0)
