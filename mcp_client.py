@@ -266,6 +266,19 @@ async def _validate_mcp_url_target(
     return url
 
 
+async def _validate_mcp_oauth_redirect_uri(raw_url: str) -> str:
+    """Permit HTTPS callbacks, or HTTP loopback callbacks for local development only."""
+    parsed = urlparse((raw_url or "").strip())
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.username is not None or parsed.password is not None or parsed.fragment or parsed.query:
+        raise ValueError("OAuth redirect URI must not contain credentials, query strings, or fragments.")
+    if parsed.scheme == "https":
+        return await _validate_mcp_url_target(raw_url, require_https=True)
+    if parsed.scheme == "http" and hostname in {"localhost", "127.0.0.1", "::1"}:
+        return await _validate_mcp_url_target(raw_url, allow_private=True)
+    raise ValueError("OAuth redirect URI must use HTTPS, except for localhost development callbacks.")
+
+
 def _mcp_httpx_client_factory(
     headers: Optional[Dict[str, str]] = None,
     timeout: Optional[httpx.Timeout] = None,
@@ -425,11 +438,7 @@ async def register_mcp_oauth_client(
     if not owner:
         raise ValueError("A user id is required to isolate OAuth client registration.")
     endpoint = await _validate_mcp_url_target(registration_endpoint, require_https=True)
-    # RFC 8252 permits loopback HTTP redirect URIs for native/local development.
-    # The token endpoint remains HTTPS-only and redirect_uri is supplied by Orbit.
-    safe_redirect_uri = await _validate_mcp_url_target(
-        redirect_uri, allow_private=True
-    )
+    safe_redirect_uri = await _validate_mcp_oauth_redirect_uri(redirect_uri)
     cache_key = (owner, endpoint, safe_redirect_uri)
     cached = _DYN_REG_CACHE.get(cache_key)
     if cached:
@@ -478,7 +487,7 @@ async def exchange_mcp_oauth_code(
 ) -> Dict[str, Any]:
     """Exchange an authorization code using PKCE and a validated token endpoint."""
     endpoint = await _validate_mcp_url_target(token_endpoint, require_https=True)
-    safe_redirect_uri = await _validate_mcp_url_target(redirect_uri, require_https=True)
+    safe_redirect_uri = await _validate_mcp_oauth_redirect_uri(redirect_uri)
     payload = {
         "grant_type": "authorization_code",
         "code": str(code),
