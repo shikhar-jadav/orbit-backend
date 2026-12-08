@@ -326,14 +326,34 @@ class TestTaskServerEndpoints(unittest.IsolatedAsyncioTestCase):
         self.test_database.close()
 
     async def test_create_and_get_task_endpoints(self):
+        other_user, _ = server.chat_store.create_user(
+            email=f"other_taskuser_{uuid4().hex[:8]}@example.com",
+            display_name="Other Task User",
+            password_hash="hashed_pw",
+        )
+        other_thread = server.chat_store.create_thread(
+            title="Private other-user thread",
+            user_id=other_user["user_id"],
+        )
+        forbidden = await self.client.post(
+            "/api/tasks",
+            json={"message": "Write into another user's workspace", "thread_id": other_thread["thread_id"]},
+            headers=self.headers,
+        )
+        self.assertEqual(forbidden.status_code, 404)
+
         resp = await self.client.post(
             "/api/tasks",
-            json={"message": "Perform research on 100 targets"},
+            json={
+                "message": "Perform research on 100 targets",
+                "organization_id": "attacker-selected-tenant",
+            },
             headers=self.headers,
         )
         self.assertEqual(resp.status_code, 202)
         task_data = resp.json()
         self.assertEqual(task_data["status"], "queued")
+        self.assertEqual(task_data["organization_id"], self.user_id)
         task_id = task_data["id"]
 
         # Get task details
