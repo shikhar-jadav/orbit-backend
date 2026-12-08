@@ -72,6 +72,25 @@ async def test_dns_resolved_private_mcp_targets_are_blocked(monkeypatch):
         await mcp_client._validate_mcp_url_target("https://evil.example/mcp")
 
 
+@pytest.mark.asyncio
+async def test_oauth_redirect_uri_only_allows_https_or_loopback_http(monkeypatch):
+    _fake_public_dns(monkeypatch)
+    assert await mcp_client._validate_mcp_oauth_redirect_uri(
+        "https://orbit.example.com/oauth/callback"
+    ) == "https://orbit.example.com/oauth/callback"
+    assert await mcp_client._validate_mcp_oauth_redirect_uri(
+        "http://localhost:8000/oauth/callback"
+    ) == "http://localhost:8000/oauth/callback"
+    with pytest.raises(ValueError, match="HTTPS|localhost"):
+        await mcp_client._validate_mcp_oauth_redirect_uri(
+            "http://attacker.example/oauth/callback"
+        )
+    with pytest.raises(ValueError, match="credentials|query|fragments"):
+        await mcp_client._validate_mcp_oauth_redirect_uri(
+            "https://orbit.example.com/oauth/callback?secret=1"
+        )
+
+
 def test_pkce_pair_valid_s256():
     verifier, challenge = mcp_client.generate_pkce_pair()
     expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("utf-8")).digest()).decode("utf-8").rstrip("=")
