@@ -954,7 +954,9 @@ async def run_code(
         sandbox_command = [
             sandbox,
             "--die-with-parent",
-            "--new-session",
+            # The outer process already has its own session via start_new_session=True.
+            # Keep descendants in that process group so timeout/output-limit cancellation
+            # can kill the complete sandbox process tree.
             "--unshare-all",
             "--clearenv",
             "--ro-bind", "/usr", "/usr",
