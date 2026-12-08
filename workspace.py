@@ -1033,29 +1033,80 @@ async def run_code(
             },
             start_new_session=True,
         )
+        max_stream_bytes = 64 * 1024
+        overflow_event = asyncio.Event()
+
+        async def read_bounded(stream):
+            captured = bytearray()
+            overflowed = False
+            while True:
+                chunk = await stream.read(8192)
+                if not chunk:
+                    break
+                remaining = max_stream_bytes - len(captured)
+                if remaining > 0:
+                    captured.extend(chunk[:remaining])
+                if len(chunk) > max(remaining, 0):
+                    overflowed = True
+                    overflow_event.set()
+            return bytes(captured), overflowed
+
+        stdout_task = asyncio.create_task(read_bounded(proc.stdout))
+        stderr_task = asyncio.create_task(read_bounded(proc.stderr))
+        wait_task = asyncio.create_task(proc.wait())
+        overflow_task = asyncio.create_task(overflow_event.wait())
+        timeout_task = asyncio.create_task(
+            asyncio.sleep(max(1.0, min(float(timeout_seconds), 60.0)))
+        )
         try:
-            stdout_data, stderr_data = await asyncio.wait_for(
-                proc.communicate(), timeout=max(1.0, min(float(timeout_seconds), 60.0))
+            await asyncio.wait(
+                {wait_task, overflow_task, timeout_task},
+                return_when=asyncio.FIRST_COMPLETED,
             )
-        except asyncio.TimeoutError:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await proc.wait()
+            timed_out = timeout_task.done() and not wait_task.done() and not overflow_event.is_set()
+            output_limited = overflow_event.is_set()
+
+            if (timed_out or output_limited) and not wait_task.done():
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await wait_task
+        finally:
+            for pending_task in (overflow_task, timeout_task):
+                if not pending_task.done():
+                    pending_task.cancel()
+            await asyncio.gather(overflow_task, timeout_task, return_exceptions=True)
+
+        stdout_data, stdout_overflowed = await stdout_task
+        stderr_data, stderr_overflowed = await stderr_task
+        output_limited = output_limited or stdout_overflowed or stderr_overflowed
+        duration = round(asyncio.get_running_loop().time() - start_time, 3)
+        stdout_str = stdout_data.decode("utf-8", errors="replace")
+        stderr_str = stderr_data.decode("utf-8", errors="replace")
+
+        if timed_out:
             sync_workspace_dir(thread_id)
             return {
                 "status": "timeout",
                 "exit_code": -1,
-                "duration_seconds": max(1, int(timeout_seconds)),
+                "duration_seconds": duration,
                 "error": f"Execution timed out after {timeout_seconds}s.",
-                "stdout": "",
-                "stderr": f"Sandbox process group killed after {timeout_seconds} seconds.",
+                "stdout": stdout_str[:5000],
+                "stderr": stderr_str[-5000:],
             }
 
-        duration = round(asyncio.get_running_loop().time() - start_time, 3)
-        stdout_str = stdout_data.decode("utf-8", errors="replace")
-        stderr_str = stderr_data.decode("utf-8", errors="replace")
+        if output_limited:
+            sync_workspace_dir(thread_id)
+            return {
+                "status": "output_limit",
+                "exit_code": -1,
+                "duration_seconds": duration,
+                "error": "Execution stopped because stdout or stderr exceeded the 64 KiB output limit.",
+                "stdout": stdout_str[:5000],
+                "stderr": stderr_str[-5000:],
+                "truncated": True,
+            }
         sync_workspace_dir(thread_id)
 
         # Bubblewrap failures (missing namespaces, unsupported kernel policy, etc.)
@@ -1086,6 +1137,14 @@ async def run_code(
             "stderr": stderr_str[-5000:],
             "truncated": truncated,
         }
+    except asyncio.CancelledError:
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+        raise
     except Exception as exc:
         if proc is not None and proc.returncode is None:
             try:
