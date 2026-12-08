@@ -6,12 +6,15 @@ Tests end-to-end storage, vector embedding generation, payload filtering, and se
 from dotenv import load_dotenv
 load_dotenv(override=True)
 
+import os
 import pytest
 from memory_store import MemoryStoreManager
 from qdrant_vector import QdrantVectorStore
 
 
 def test_qdrant_vector_store_direct():
+    if not (os.getenv("QDRANT_URL") and os.getenv("QDRANT_API_KEY")):
+        pytest.skip("QDRANT_URL and QDRANT_API_KEY are required for the live Qdrant integration test.")
     vector_store = QdrantVectorStore()
     assert vector_store.is_ready is True
 
@@ -53,6 +56,8 @@ def test_qdrant_vector_store_direct():
 
 
 def test_memory_store_manager_with_qdrant():
+    if not (os.getenv("QDRANT_URL") and os.getenv("QDRANT_API_KEY")):
+        pytest.skip("QDRANT_URL and QDRANT_API_KEY are required for the live Qdrant integration test.")
     store_mgr = MemoryStoreManager(database=None)  # Uses the native in-memory store + Qdrant
     assert store_mgr.qdrant_vector is not None
     assert store_mgr.qdrant_vector.is_ready is True
