@@ -1038,6 +1038,16 @@ def test_chat_interrupt_endpoint_resume_via_http(isolated_env):
         tool_permissions={"test_tool": "approval"},
         is_connected=True,
     )
+    store.create_approval(
+        approval_id="test-int-123",
+        user_id=user_id,
+        thread_id=None,
+        tool_name="test_tool",
+        action_summary="Run test tool",
+        risk_level="medium",
+        connector_id=conn["id"],
+        details={},
+    )
 
     loop = asyncio.new_event_loop()
     fut = loop.create_future()
@@ -1067,7 +1077,7 @@ def test_chat_interrupt_endpoint_resume_via_http(isolated_env):
 
     # Database permission updated
     updated = store.get_personal_connector(user_id, conn["id"])
-    assert updated["tool_permissions"]["test_tool"] == "approval"  # ephemeral test interrupt has no persisted approval policy scope
+    assert updated["tool_permissions"]["test_tool"] == "allow"
 
 
 def test_chat_interrupt_endpoint_multi_question_multi_select(isolated_env):
