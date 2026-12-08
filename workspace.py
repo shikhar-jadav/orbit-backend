@@ -2,6 +2,9 @@ import os
 import sys
 import asyncio
 import subprocess
+import shutil
+import shlex
+import signal
 import contextvars
 import base64
 import mimetypes
@@ -887,85 +890,190 @@ async def run_code(
     timeout_seconds: int = 15,
     thread_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Asynchronously executes a Python script or command inside the workspace directory.
-    Guarded with strict timeout, directory sandboxing, and output truncation.
-    """
-    ws_dir = get_workspace_dir(thread_id)
-    _enforce_inputs_readonly(ws_dir)
-    cmd_args = args or []
-    
-    # If the user passed a python file path (e.g. 'main.py' or 'script.py')
-    clean_target = command_or_file.strip()
-    if clean_target.endswith(".py") or (ws_dir / clean_target).is_file():
-        safe_file = resolve_safe_path(clean_target, thread_id)
-        executable = sys.executable  # Current python interpreter
-        full_command = [executable, str(safe_file)] + cmd_args
-    else:
-        # Run command directly in workspace shell
-        full_command = [sys.executable, "-c", command_or_file] if not clean_target.startswith("python") else [sys.executable] + clean_target.split()[1:]
+    """Execute user code in a fail-closed Bubblewrap sandbox.
 
-    start_time = asyncio.get_event_loop().time()
+    Only the current workspace is writable/visible. The application filesystem is
+    read-only, credentials/environment variables are not inherited, and networking
+    is disabled. If Bubblewrap is unavailable or the host forbids namespaces, the
+    code is not executed.
+    """
+    ws_dir = get_workspace_dir(thread_id).resolve()
+    _enforce_inputs_readonly(ws_dir)
+    sandbox = shutil.which("bwrap")
+    if not sandbox:
+        return {
+            "status": "error",
+            "exit_code": -1,
+            "duration_seconds": 0,
+            "error": "Secure code execution is unavailable: Bubblewrap sandbox is not installed.",
+            "stdout": "",
+            "stderr": "Install the configured OS sandbox before enabling workspace execution.",
+        }
+
+    clean_target = (command_or_file or "").strip()
+    if not clean_target:
+        return {
+            "status": "error",
+            "exit_code": -1,
+            "duration_seconds": 0,
+            "error": "No code or workspace file was provided.",
+            "stdout": "",
+            "stderr": "No code or workspace file was provided.",
+        }
+
+    cmd_args = list(args or [])
+    try:
+        candidate = ws_dir / clean_target
+        if clean_target.endswith(".py") or candidate.is_file():
+            safe_file = resolve_safe_path(clean_target, thread_id)
+            relative = safe_file.relative_to(ws_dir).as_posix()
+            inner_command = [sys.executable, f"/workspace/{relative}", *cmd_args]
+        else:
+            try:
+                tokens = shlex.split(clean_target)
+            except ValueError as exc:
+                raise ValueError(f"Invalid command syntax: {exc}") from exc
+
+            if tokens and tokens[0] in {"python", "python3", Path(sys.executable).name}:
+                if len(tokens) < 2:
+                    raise ValueError("Provide a Python file or Python code after the interpreter.")
+                if tokens[1] == "-c":
+                    if len(tokens) < 3:
+                        raise ValueError("python -c requires a code string.")
+                    inner_command = [sys.executable, "-c", tokens[2], *tokens[3:], *cmd_args]
+                else:
+                    script = resolve_safe_path(tokens[1], thread_id)
+                    if not script.is_file():
+                        raise ValueError("The requested Python script does not exist in this workspace.")
+                    relative = script.relative_to(ws_dir).as_posix()
+                    inner_command = [sys.executable, f"/workspace/{relative}", *tokens[2:], *cmd_args]
+            else:
+                # The agent's "command" input is Python source, never a shell command.
+                inner_command = [sys.executable, "-c", clean_target]
+
+        sandbox_command = [
+            sandbox,
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-all",
+            "--clearenv",
+            "--ro-bind", "/usr", "/usr",
+            "--dev", "/dev",
+            "--proc", "/proc",
+            "--tmpfs", "/tmp",
+            "--bind", str(ws_dir), "/workspace",
+        ]
+        # User uploads are a read-only input source, not an editable part of the
+        # agent workspace. Mount them read-only inside the isolated namespace too.
+        inputs_dir = ws_dir / "inputs"
+        if inputs_dir.is_dir():
+            sandbox_command.extend(["--ro-bind", "/workspace/inputs", "/workspace/inputs"])
+        sandbox_command.extend([
+            "--chdir", "/workspace",
+            "--setenv", "HOME", "/tmp",
+            "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
+            "--setenv", "PYTHONUNBUFFERED", "1",
+            "--setenv", "PYTHONDONTWRITEBYTECODE", "1",
+        ])
+        for readonly_file in ("/etc/ld.so.cache",):
+            if Path(readonly_file).is_file():
+                sandbox_command.extend(["--ro-bind", readonly_file, readonly_file])
+        ssl_dir = Path("/etc/ssl")
+        if ssl_dir.is_dir():
+            sandbox_command.extend(["--ro-bind", str(ssl_dir), str(ssl_dir)])
+        sandbox_command.extend(["--", *inner_command])
+    except (ValueError, OSError) as exc:
+        return {
+            "status": "error",
+            "exit_code": -1,
+            "duration_seconds": 0,
+            "error": str(exc),
+            "stdout": "",
+            "stderr": str(exc),
+        }
+
+    start_time = asyncio.get_running_loop().time()
+    proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            *full_command,
+            *sandbox_command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(ws_dir),
             env={
-                **os.environ,
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
                 "PYTHONUNBUFFERED": "1",
                 "PYTHONDONTWRITEBYTECODE": "1",
-            }
+            },
+            start_new_session=True,
         )
-        
         try:
             stdout_data, stderr_data = await asyncio.wait_for(
-                proc.communicate(), timeout=float(timeout_seconds)
+                proc.communicate(), timeout=max(1.0, min(float(timeout_seconds), 60.0))
             )
         except asyncio.TimeoutError:
             try:
-                proc.kill()
+                os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            await proc.wait()
             sync_workspace_dir(thread_id)
             return {
                 "status": "timeout",
                 "exit_code": -1,
-                "duration_seconds": timeout_seconds,
+                "duration_seconds": max(1, int(timeout_seconds)),
                 "error": f"Execution timed out after {timeout_seconds}s.",
                 "stdout": "",
-                "stderr": f"Process killed after {timeout_seconds} seconds.",
+                "stderr": f"Sandbox process group killed after {timeout_seconds} seconds.",
             }
-        
-        duration = round(asyncio.get_event_loop().time() - start_time, 3)
+
+        duration = round(asyncio.get_running_loop().time() - start_time, 3)
         stdout_str = stdout_data.decode("utf-8", errors="replace")
         stderr_str = stderr_data.decode("utf-8", errors="replace")
         sync_workspace_dir(thread_id)
-        
-        # Truncate output to prevent LLM context saturation (max 5,000 characters)
+
+        # Bubblewrap failures (missing namespaces, unsupported kernel policy, etc.)
+        # fail closed. Never retry this command outside the sandbox.
+        if proc.returncode != 0 and (
+            "bwrap:" in stderr_str.lower()
+            or "operation not permitted" in stderr_str.lower()
+            or "permission denied" in stderr_str.lower()
+        ):
+            return {
+                "status": "error",
+                "exit_code": proc.returncode,
+                "duration_seconds": duration,
+                "error": "Secure execution sandbox could not be started. The code was not run.",
+                "stdout": "",
+                "stderr": stderr_str[-2000:],
+            }
+
         max_chars = 5000
-        truncated = False
-        if len(stdout_str) > max_chars:
-            stdout_str = stdout_str[:max_chars] + f"\n... [Output truncated; total {len(stdout_str)} chars]"
-            truncated = True
-            
+        truncated = len(stdout_str) > max_chars
+        if truncated:
+            stdout_str = stdout_str[:max_chars] + f"\\n... [Output truncated; total {len(stdout_str)} chars]"
         return {
             "status": "completed" if proc.returncode == 0 else "failed",
             "exit_code": proc.returncode,
             "duration_seconds": duration,
             "stdout": stdout_str,
-            "stderr": stderr_str,
+            "stderr": stderr_str[-5000:],
             "truncated": truncated,
         }
-    except Exception as e:
+    except Exception as exc:
+        if proc is not None and proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+            except ProcessLookupError:
+                pass
         return {
             "status": "error",
             "exit_code": -1,
-            "duration_seconds": round(asyncio.get_event_loop().time() - start_time, 3),
-            "error": str(e),
+            "duration_seconds": round(asyncio.get_running_loop().time() - start_time, 3),
+            "error": str(exc),
             "stdout": "",
-            "stderr": str(e),
+            "stderr": str(exc),
         }
 
 
