@@ -204,7 +204,8 @@ def test_personal_skills_crud_upload_security_and_marketplace_isolation(isolated
 
 
 def test_skillspector_real_scanner_blocks_threats_across_create_edit_and_upload(isolated_env):
-    assert skill_security.find_skillspector_binary() is not None
+    if skill_security.find_skillspector_binary() is None:
+        pytest.skip("Optional NVIDIA SkillSpector CLI is not installed in this CI environment.")
 
     client = TestClient(server.app)
     _signup_user(client, "sec@example.com", "SecurityUser")
@@ -290,6 +291,7 @@ def test_skillspector_adaptive_timeout_stdin_devnull_and_timeout_reporting(monke
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
 
     monkeypatch.setattr(skill_security.subprocess, "run", fake_timeout_run)
+    monkeypatch.setattr(skill_security, "find_skillspector_binary", lambda: "skillspector")
 
     res = skill_security.scan_skill_bundle_sync(
         name="heavy-skill",
@@ -961,6 +963,7 @@ async def test_chat_stream_interrupt_pause_and_resume_same_loop(isolated_env, mo
     test_agent = ReActAgent(provider_manager=manager, tools=[])
 
     active_interrupts: Dict[str, asyncio.Future] = {}
+    active_interrupt_owners: Dict[str, str] = {}
     events = []
     interrupt_captured = None
 
@@ -971,6 +974,7 @@ async def test_chat_stream_interrupt_pause_and_resume_same_loop(isolated_env, mo
             target_user_id=user_id,
             chat_store=store,
             active_interrupts=active_interrupts,
+            active_interrupt_owners=active_interrupt_owners,
         ):
             events.append(ev)
             if ev.get("type") == "interrupt":
@@ -1038,6 +1042,7 @@ def test_chat_interrupt_endpoint_resume_via_http(isolated_env):
     loop = asyncio.new_event_loop()
     fut = loop.create_future()
     server.ACTIVE_CHAT_INTERRUPTS["test-int-123"] = fut
+    server.ACTIVE_CHAT_INTERRUPT_OWNERS["test-int-123"] = user_id
 
     resume_res = client.post(
         "/chat/interrupt/test-int-123/resume",
@@ -1068,10 +1073,12 @@ def test_chat_interrupt_endpoint_resume_via_http(isolated_env):
 def test_chat_interrupt_endpoint_multi_question_multi_select(isolated_env):
     """Verify POST /chat/interrupt/{id}/resume handles structured answers and fallback lookup instantly."""
     client = TestClient(server.app)
+    user = _signup_user(client, "multi-interrupt@example.com", "Multi Interrupt")
 
     loop = asyncio.new_event_loop()
     fut = loop.create_future()
     server.ACTIVE_CHAT_INTERRUPTS["q-test-multi-456"] = fut
+    server.ACTIVE_CHAT_INTERRUPT_OWNERS["q-test-multi-456"] = user["user_id"]
 
     # Test resume with multi-question answers dictionary and fallback key lookup
     resume_res = client.post(
@@ -1102,12 +1109,13 @@ def test_chat_stream_native_resume_payload(isolated_env):
     """Verify that POST /chat/stream natively accepts { thread_id, resume, interrupt_id } to resume
     in-flight agent interrupts directly without needing a separate /chat/interrupt/{id}/resume route."""
     client = TestClient(server.app)
-    _signup_user(client, "native-resume@example.com", "Native Resume")
+    native_user = _signup_user(client, "native-resume@example.com", "Native Resume")
 
     loop = asyncio.new_event_loop()
     fut = loop.create_future()
     int_id = "appr-native-stream-777"
     server.ACTIVE_CHAT_INTERRUPTS[int_id] = fut
+    server.ACTIVE_CHAT_INTERRUPT_OWNERS[int_id] = native_user["user_id"]
 
     resume_res = client.post(
         "/chat/stream",
@@ -1336,6 +1344,7 @@ async def test_mcp_oauth_token_auto_refresh_on_401(isolated_env, monkeypatch):
         tool_permissions={"notion-search": "allow"},
         is_connected=True,
     )
+    conn = store.get_personal_connector(user_id, conn["id"], include_secrets=True)
 
     call_count = {"calls": 0, "refreshes": 0}
 
