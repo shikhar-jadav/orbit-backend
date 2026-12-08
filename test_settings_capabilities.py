@@ -1088,7 +1088,7 @@ def test_chat_interrupt_endpoint_multi_question_multi_select(isolated_env):
     loop = asyncio.new_event_loop()
     fut = loop.create_future()
     server.ACTIVE_CHAT_INTERRUPTS["test-multi-456"] = fut
-    server.ACTIVE_CHAT_INTERRUPT_OWNERS["q-test-multi-456"] = user["user_id"]
+    server.ACTIVE_CHAT_INTERRUPT_OWNERS["test-multi-456"] = user["user_id"]
 
     # Test resume with multi-question answers dictionary and fallback key lookup
     resume_res = client.post(
