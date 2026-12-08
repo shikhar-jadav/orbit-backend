@@ -5397,7 +5397,7 @@ async def disconnect_personal_connector(
     rev_endpoint = oauth_meta.get("revocation_endpoint")
     if rev_endpoint and oauth_tokens.get("access_token"):
         try:
-            async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
                 await mcp_client.revoke_mcp_oauth_token(
                     client,
                     rev_endpoint,
@@ -5456,7 +5456,7 @@ async def start_personal_connector_oauth(
         mcp_url, str(adv.get("marketplace_id") or ""), existing.get("name", "")
     )
 
-    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
         if not oauth_meta or not oauth_meta.get("authorization_endpoint"):
             oauth_meta = await mcp_client.discover_mcp_oauth_metadata(client, mcp_url)
             if oauth_meta:
@@ -5465,9 +5465,32 @@ async def start_personal_connector_oauth(
         if not oauth_meta or not oauth_meta.get("authorization_endpoint"):
             return {"needs_oauth": False}
 
-        base_url = str(request.base_url).rstrip("/")
-        if "0.0.0.0" in base_url or "testserver" in base_url or "127.0.0.1" in base_url or "localhost" in base_url:
+        # Never derive an OAuth callback URL from the incoming Host header:
+        # it is user-controlled and could redirect an authorization code to an
+        # attacker-owned domain. Production must configure ORBIT_PUBLIC_URL.
+        configured_public_url = os.getenv("ORBIT_PUBLIC_URL", "").strip()
+        if configured_public_url:
+            try:
+                safe_public_url = mcp_client.validate_mcp_url(
+                    configured_public_url, require_https=True
+                )
+                parsed_public_url = urllib.parse.urlparse(safe_public_url)
+                base_url = f"{parsed_public_url.scheme}://{parsed_public_url.netloc}"
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="ORBIT_PUBLIC_URL must be a valid HTTPS origin for OAuth callbacks.",
+                ) from exc
+        elif (request.url.hostname or "").lower() in {
+            "localhost", "127.0.0.1", "::1", "testserver"
+        }:
+            # Local development only; never use this fallback for a public host.
             base_url = "http://localhost:8000"
+        else:
+            raise HTTPException(
+                status_code=503,
+                detail="Configure ORBIT_PUBLIC_URL before starting MCP OAuth.",
+            )
         redirect_uri = f"{base_url}/settings/personal-connectors/oauth/callback"
 
         cred_res = oauth_providers.resolve_oauth_client_credentials(
@@ -5632,7 +5655,7 @@ p {{ margin: 0; color: #a1a1aa; font-size: 13.5px; line-height: 1.5; }}
     mcp_url = session_info["mcp_url"]
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=False, trust_env=False) as client:
             token_payload = await mcp_client.exchange_mcp_oauth_code(
                 client,
                 token_endpoint=token_endpoint,
@@ -8374,7 +8397,7 @@ async def _sync_marketplace_remote_mcp(
             rev_endpoint = oauth_meta.get("revocation_endpoint")
             if rev_endpoint and oauth_tokens.get("access_token"):
                 try:
-                    async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                    async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
                         await mcp_client.revoke_mcp_oauth_token(
                             client,
                             rev_endpoint,
