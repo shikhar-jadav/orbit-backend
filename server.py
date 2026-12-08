@@ -431,6 +431,7 @@ def _initialize_application_state() -> None:
             task_store=task_store,
             agent=agent,
             chat_store=chat_store,
+            bot_store=bot_store,
         )
         proactive_store = ProactiveStore(database)
         try:
