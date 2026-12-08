@@ -191,24 +191,51 @@ class TaskStore:
             return self._row_to_task_dict(updated)
 
     def recover_orphaned_tasks(self) -> List[Dict[str, Any]]:
-        """Find tasks that were left in RUNNING status on server crash, requeue or mark for resume."""
+        """Fail interrupted tasks instead of replaying actions with uncertain side effects."""
+        now = _utc_now()
+        recovery_error = {
+            "error": (
+                "The backend restarted while this task was running or waiting for approval. "
+                "Orbit did not replay it automatically. Check any external actions before retrying."
+            ),
+            "recovery": "interrupted_after_restart",
+        }
+        recovered: List[Dict[str, Any]] = []
         with self._connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM tasks WHERE status = %s", (TaskStatus.RUNNING,)
+                "SELECT * FROM tasks WHERE status IN (%s, %s)",
+                (TaskStatus.RUNNING, TaskStatus.WAITING_APPROVAL),
             ).fetchall()
-            recovered = []
-            for r in rows:
-                tid = r["id"]
+            for row in rows:
+                task_id = str(row["id"])
                 conn.execute(
                     """
                     UPDATE tasks
-                    SET status = %s, retry_count = retry_count + 1
+                    SET status = %s, error = %s, completed_at = %s
                     WHERE id = %s
                     """,
-                    (TaskStatus.QUEUED, tid),
+                    (
+                        TaskStatus.FAILED,
+                        json.dumps(recovery_error, ensure_ascii=False),
+                        now,
+                        task_id,
+                    ),
                 )
-                recovered.append(self._row_to_task_dict(r))
-            return recovered
+                recovered_task = self._row_to_task_dict(row)
+                recovered_task.update({
+                    "status": TaskStatus.FAILED,
+                    "error": recovery_error,
+                    "completed_at": now,
+                })
+                recovered.append(recovered_task)
+
+        for task in recovered:
+            self.append_event(
+                task["id"],
+                event_type=TaskEventType.TASK_FAILED,
+                payload=recovery_error,
+            )
+        return recovered
 
     def append_event(
         self,
@@ -391,10 +418,14 @@ class DurableExecutionEngine:
 
         self._cancelled_tasks.add(task_id)
 
-        # Cancel any pending approval wait
-        fut = self._pending_approvals.pop(task_id, None)
-        if fut and not fut.done():
-            fut.set_result({"action": "cancelled"})
+        # Cancel any pending approval wait and remove every alias for its Future.
+        fut = self._pending_approvals.get(task_id)
+        if fut:
+            for key, pending in list(self._pending_approvals.items()):
+                if pending is fut:
+                    self._pending_approvals.pop(key, None)
+            if not fut.done():
+                fut.set_result({"action": "cancelled"})
 
         now = _utc_now()
         self.store.update_task_status(
@@ -470,6 +501,7 @@ class DurableExecutionEngine:
         )
 
         active_interrupts: Dict[str, asyncio.Future] = {}
+        active_interrupt_owners: Dict[str, str] = {}
         collected_tokens: List[str] = []
         collected_tools: List[Dict[str, Any]] = []
 
@@ -507,6 +539,7 @@ class DurableExecutionEngine:
                 target_user_id=user_id,
                 chat_store=self.chat_store,
                 active_interrupts=active_interrupts,
+                active_interrupt_owners=active_interrupt_owners,
                 **run_kwargs,
             ):
                 if task_id in self._cancelled_tasks:
@@ -593,14 +626,24 @@ class DurableExecutionEngine:
                         edata,
                     )
 
-                    # Wire up to active_interrupts so the agent generator resumes
+                    # Wire up to the owner-bound agent interrupt so the approval
+                    # endpoint can safely resume this task's live execution.
                     int_id = edata.get("interrupt_id") or req_id
                     if int_id and int_id in active_interrupts:
                         agent_fut = active_interrupts[int_id]
-                        # Wait for external resume call
                         decision = await fut
+                        if task_id in self._cancelled_tasks or decision.get("action") == "cancelled":
+                            if not agent_fut.done():
+                                agent_fut.set_result({
+                                    "action": "decline",
+                                    "reason": "Task cancelled by the user.",
+                                })
+                            return
                         if not agent_fut.done():
                             agent_fut.set_result(decision)
+                    self._pending_approvals.pop(str(req_id), None)
+                    if task_id in self._cancelled_tasks:
+                        return
                     self.store.update_task_status(task_id, status=TaskStatus.RUNNING)
 
                 elif etype == "done":
@@ -641,6 +684,11 @@ class DurableExecutionEngine:
                     )
                     await self._deliver_task_failure(task, err_msg, now)
                     return
+
+            # A cancellation already wrote the terminal state and event. Never
+            # overwrite it with a synthetic successful completion.
+            if task_id in self._cancelled_tasks:
+                return
 
             # Fallback completion if done wasn't explicitly yielded
             now = _utc_now()
