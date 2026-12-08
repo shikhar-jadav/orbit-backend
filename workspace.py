@@ -961,8 +961,34 @@ async def run_code(
             "--dev", "/dev",
             "--proc", "/proc",
             "--tmpfs", "/tmp",
-            "--bind", str(ws_dir), "/workspace",
         ]
+
+        # Hosted Python installations (for example GitHub Actions) may live under
+        # /opt rather than /usr. Mount only the active Python runtime read-only;
+        # do not expose the runner workspace, credentials, or unrelated host paths.
+        python_base = Path(sys.base_prefix).resolve()
+        if not python_base.is_relative_to(Path("/usr")):
+            app_root = Path(__file__).resolve().parent
+            if python_base == app_root or app_root.is_relative_to(python_base):
+                raise RuntimeError(
+                    "Secure execution cannot expose a Python runtime located inside the application tree."
+                )
+            for parent in reversed(python_base.parents):
+                if parent == Path("/"):
+                    break
+                if not parent.is_relative_to(Path("/usr")):
+                    sandbox_command.extend(["--dir", str(parent)])
+            sandbox_command.extend(["--dir", str(python_base)])
+            sandbox_command.extend(["--ro-bind", str(python_base), str(python_base)])
+
+        # Dynamic loader libraries are needed by Python but remain read-only.
+        for library_dir in (Path("/lib"), Path("/lib64")):
+            if library_dir.exists():
+                sandbox_command.extend(["--ro-bind", str(library_dir), str(library_dir)])
+
+        sandbox_command.extend([
+            "--bind", str(ws_dir), "/workspace",
+        ])
         # User uploads are a read-only input source, not an editable part of the
         # agent workspace. Mount them read-only inside the isolated namespace too.
         inputs_dir = ws_dir / "inputs"
