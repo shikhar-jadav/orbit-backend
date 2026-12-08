@@ -1699,8 +1699,8 @@ class ReActAgent:
                                         tool_result = "Blocked: explicit approval is required, but a secure approval session is unavailable. Retry from the Orbit chat."
                                     else:
                                         request_id, future, approval_events = approval
-                                        if approval_context and approval_context.get("background_run"):
-                                            checkpoint_approval_ids[tool_id] = request_id
+                                        # Persist tool-boundary state for foreground and background approvals alike.
+                                        checkpoint_approval_ids[tool_id] = request_id
                                         for approval_event in approval_events:
                                             yield approval_event
                                         user_decision = await _await_action_approval(
@@ -1777,6 +1777,12 @@ class ReActAgent:
                                         active_interrupt_owners=active_interrupt_owners,
                                         approval_context=approval_context,
                                         approval_thread_id=thread_id,
+                                        execution_checkpoint=build_execution_checkpoint(
+                                            tool_name=tool_name,
+                                            bound_tool_name=tool_name,
+                                            tool_args=tool_args,
+                                            tool_id=tool_id,
+                                        ),
                                     )
                                     if approval is None:
                                         tool_result = "Blocked: this action requires explicit approval, but a secure approval session is unavailable."
@@ -1907,8 +1913,8 @@ class ReActAgent:
                                     tool_result = "Blocked: this connector action requires approval, but a secure approval session is unavailable. Retry from the Orbit chat."
                                 else:
                                     request_id, future, approval_events = approval
-                                    if approval_context and approval_context.get("background_run"):
-                                        checkpoint_approval_ids[tool_id] = request_id
+                                    # Persist tool-boundary state for foreground and background approvals alike.
+                                    checkpoint_approval_ids[tool_id] = request_id
                                     for approval_event in approval_events:
                                         yield approval_event
                                     user_decision = await _await_action_approval(
