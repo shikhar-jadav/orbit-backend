@@ -745,12 +745,19 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
         events.append(ev)
         if ev.get("type") == "interrupt":
             approval_id = ev["data"]["interrupt_id"]
-            pending = active_interrupts[approval_id]
-            pending.set_result({
+            decision = {
                 "action": "approve",
                 "selected_titles": ["Allow once (Recommended)"],
                 "always_allow": False,
-            })
+            }
+            resolved = store.resolve_approval_checkpoint(
+                approval_id,
+                user_id=alice["user_id"],
+                status="approved",
+                decision=decision,
+            )
+            assert resolved is not None
+            active_interrupts[approval_id].set_result(decision)
 
     assert approval_id
     assert active_interrupt_owners == {}
@@ -1028,15 +1035,23 @@ async def test_chat_stream_interrupt_pause_and_resume_same_loop(isolated_env, mo
     fut = active_interrupts[interrupt_captured]
     assert not fut.done()
 
-    # Resume the interrupt with approve and always_allow
-    fut.set_result({
+    # Resolve the persisted approval record as the HTTP endpoint would.
+    decision = {
         "action": "approve",
         "always_allow": True,
         "selected_titles": ["Always allow this tool"],
         "custom_text": "",
         "connector_id": conn["id"],
         "tool_name": "delete_db",
-    })
+    }
+    resolved = store.resolve_approval_checkpoint(
+        interrupt_captured,
+        user_id=user_id,
+        status="approved",
+        decision=decision,
+    )
+    assert resolved is not None
+    fut.set_result(decision)
 
     # Await completion of the stream
     await asyncio.wait_for(task, timeout=5.0)
