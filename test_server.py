@@ -372,14 +372,12 @@ class TestConversationVersionEndpoints(unittest.IsolatedAsyncioTestCase):
 
         class StubAgent:
             def __init__(self):
-                self.replaced_histories = []
+                self.run_kwargs = []
 
             async def astream_run(self, **kwargs):
+                self.run_kwargs.append(kwargs)
                 yield {"type": "token", "data": {"token": "Generated"}}
                 yield {"type": "done", "data": {"content": "Generated answer"}}
-
-            def replace_thread_history(self, thread_id, history):
-                self.replaced_histories.append((thread_id, history))
 
         self.stub_agent = StubAgent()
         server.agent = self.stub_agent
@@ -421,12 +419,11 @@ class TestConversationVersionEndpoints(unittest.IsolatedAsyncioTestCase):
             ["Edited prompt", "Generated answer"],
         )
         self.assertEqual(len(loaded["messages"][1]["variants"]), 2)
+        self.assertEqual(self.stub_agent.run_kwargs[-1]["user_query"], "Edited prompt")
         self.assertEqual(
-            self.stub_agent.replaced_histories[-1][1],
-            [
-                {"role": "user", "content": "Edited prompt"},
-                {"role": "assistant", "content": "Generated answer"},
-            ],
+            self.stub_agent.run_kwargs[-1]["chat_history"],
+            [],
+            "Regeneration must use the selected turn's preceding context, not later messages.",
         )
 
         selected = await server.select_turn_version(
