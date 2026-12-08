@@ -492,6 +492,8 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
             return _MockStreamResponse(200, json_data={})
 
         async def post(self, url, headers=None, json=None):
+            if url.endswith("/bad"):
+                return _MockStreamResponse(404, text="Not Found", reason_phrase="Not Found")
             return _MockStreamResponse(202, text="")
 
         async def get(self, url, headers=None, timeout=None):
