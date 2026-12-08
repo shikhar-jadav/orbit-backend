@@ -699,27 +699,11 @@ class ReActAgent:
         runtime_context: List[str] = []
         with activate_execution_context(exec_ctx):
 
-            # Load user-installed skills consistently for both lightweight and full turns.
-            # The query is user-scoped; Bots additionally require an explicit skill grant.
-            if chat_store is not None and target_user_id:
-                try:
-                    personal_skills = await asyncio.to_thread(
-                        chat_store.get_personal_skills, str(target_user_id)
-                    )
-                    skill_context = _build_personal_skill_context(
-                        personal_skills,
-                        allowed_skill_ids=allowed_skill_ids if bot_scoped else None,
-                    )
-                    if skill_context:
-                        runtime_context.append(skill_context)
-                except Exception as skill_load_error:
-                    print(f"[agent] Personal skills unavailable for user {target_user_id}: {skill_load_error}")
-
             lightweight_turn = _is_lightweight_chat_query(user_query)
             if lightweight_turn:
                 print(
                     "[agent] Lightweight conversational turn: skipping optional memory, "
-                    "skills, connector discovery, and tool schemas."
+                    "connector discovery, and tool schemas."
                 )
             skill_context_remaining = 8000
             configured_builtins = capability_config.get("builtin_tools")
@@ -745,6 +729,22 @@ class ReActAgent:
                 str(value) for value in (capability_config.get("skill_ids") or [])
                 if isinstance(value, str) and value.strip()
             }
+            # Load user-installed skills consistently for both lightweight and full turns.
+            # The query is user-scoped; Bots additionally require an explicit skill grant.
+            if chat_store is not None and target_user_id:
+                try:
+                    personal_skills = await asyncio.to_thread(
+                        chat_store.get_personal_skills, str(target_user_id)
+                    )
+                    skill_context = _build_personal_skill_context(
+                        personal_skills,
+                        allowed_skill_ids=allowed_skill_ids if bot_scoped else None,
+                    )
+                    if skill_context:
+                        runtime_context.append(skill_context)
+                except Exception as skill_load_error:
+                    print(f"[agent] Personal skills unavailable for user {target_user_id}: {skill_load_error}")
+
             bot_tool_permissions = capability_config.get("tool_permissions") or {}
             if not isinstance(bot_tool_permissions, dict):
                 bot_tool_permissions = {}
