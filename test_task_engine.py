@@ -325,6 +325,54 @@ class TestTaskServerEndpoints(unittest.IsolatedAsyncioTestCase):
         server.task_engine = self.original_task_engine
         self.test_database.close()
 
+    async def test_retry_clears_stale_state_and_rejects_restart_interrupted_tasks(self):
+        retryable = server.task_store.create_task(
+            user_id=self.user_id,
+            input_data={"message": "Retry after a safe failure"},
+        )
+        server.task_store.update_task_status(
+            retryable["id"],
+            status=TaskStatus.FAILED,
+            result={"content": "stale result"},
+            error={"error": "temporary failure"},
+            started_at="2026-12-08T00:00:00Z",
+            completed_at="2026-12-08T00:01:00Z",
+        )
+        retry_response = await self.client.post(
+            f"/api/tasks/{retryable['id']}/retry",
+            headers=self.headers,
+        )
+        self.assertEqual(retry_response.status_code, 200)
+        requeued = server.task_store.get_task(retryable["id"])
+        self.assertEqual(requeued["status"], TaskStatus.QUEUED)
+        self.assertIsNone(requeued["result"])
+        self.assertIsNone(requeued["error"])
+        self.assertIsNone(requeued["started_at"])
+        self.assertIsNone(requeued["completed_at"])
+        self.assertEqual(requeued["retry_count"], 1)
+
+        interrupted = server.task_store.create_task(
+            user_id=self.user_id,
+            input_data={"message": "May have executed before restart"},
+        )
+        server.task_store.update_task_status(
+            interrupted["id"],
+            status=TaskStatus.FAILED,
+            error={
+                "error": "Interrupted during restart",
+                "recovery": "interrupted_after_restart",
+            },
+        )
+        blocked = await self.client.post(
+            f"/api/tasks/{interrupted['id']}/retry",
+            headers=self.headers,
+        )
+        self.assertEqual(blocked.status_code, 409)
+        self.assertEqual(
+            server.task_store.get_task(interrupted["id"])["status"],
+            TaskStatus.FAILED,
+        )
+
     async def test_create_and_get_task_endpoints(self):
         other_user, _ = server.chat_store.create_user(
             email=f"other_taskuser_{uuid4().hex[:8]}@example.com",
