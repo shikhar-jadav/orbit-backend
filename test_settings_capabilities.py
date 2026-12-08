@@ -386,6 +386,17 @@ class _MockStreamResponse:
             self._cursor += 1
             yield line
 
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            request = httpx.Request("POST", "https://docs.langchain.com/bad")
+            response = httpx.Response(
+                self.status_code,
+                request=request,
+                headers=self.headers,
+                content=self._text.encode("utf-8"),
+            )
+            response.raise_for_status()
+
 
 def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolated_env, monkeypatch):
     client_a = TestClient(server.app)
@@ -622,6 +633,12 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
         is_enabled=True,
         is_draft=False,
     )
+
+    # Assert persistence independently so prompt-injection failures distinguish a
+    # database/fixture problem from agent runtime-context assembly.
+    alice_saved_skills = store.get_personal_skills(alice["user_id"])
+    assert any(skill["name"] == "Alice Active Skill" for skill in alice_saved_skills)
+    assert any(skill["name"] == "Alice Draft Skill" for skill in alice_saved_skills)
 
     store.create_personal_connector(
         alice["user_id"],
