@@ -415,236 +415,134 @@ async def discover_mcp_oauth_metadata(
     mcp_url: str,
     www_auth_header: str = "",
 ) -> Optional[Dict[str, Any]]:
-    """Discover OAuth 2.0 / 2.1 authorization endpoints for an MCP server (RFC 9728 & RFC 8414)."""
-    parsed_auth = _parse_www_authenticate(www_auth_header)
-    meta_url = parsed_auth.get("resource_metadata")
-    parsed_url = urlparse(mcp_url)
-    origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+    """Discover OAuth metadata without following redirects or contacting private hosts."""
+    try:
+        safe_mcp_url = await _validate_mcp_url_target(mcp_url)
+    except ValueError:
+        return None
 
+    parsed_auth = _parse_www_authenticate(www_auth_header)
+    parsed_url = urlparse(safe_mcp_url)
+    require_https = parsed_url.scheme == "https"
+    meta_url = parsed_auth.get("resource_metadata")
+    origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
     if not meta_url:
         meta_url = f"{origin}/.well-known/oauth-protected-resource"
 
-    resource_meta: Optional[Dict[str, Any]] = None
     try:
-        r_meta = await client.get(meta_url, timeout=5.0)
-        if r_meta.status_code == 200:
-            resource_meta = r_meta.json()
+        meta_url = await _validate_mcp_url_target(
+            str(meta_url), require_https=require_https
+        )
+        r_meta = await client.get(meta_url, timeout=5.0, follow_redirects=False)
+        resource_meta = r_meta.json() if r_meta.status_code == 200 else None
+        if not isinstance(resource_meta, dict):
+            resource_meta = None
     except Exception:
-        pass
+        resource_meta = None
 
     auth_servers: List[str] = []
     resource_name = ""
     scopes: List[str] = []
-    if resource_meta and isinstance(resource_meta, dict):
-        auth_servers = [str(s) for s in resource_meta.get("authorization_servers", []) if s]
-        resource_name = str(resource_meta.get("resource_name") or "")
-        scopes = [str(sc) for sc in resource_meta.get("scopes_supported", []) if sc]
+    resource_url = safe_mcp_url
+    if resource_meta:
+        raw_servers = resource_meta.get("authorization_servers")
+        if isinstance(raw_servers, list):
+            for candidate in raw_servers[:4]:
+                if not isinstance(candidate, str):
+                    continue
+                try:
+                    auth_servers.append(
+                        await _validate_mcp_url_target(
+                            candidate, require_https=require_https
+                        )
+                    )
+                except ValueError:
+                    continue
+        resource_name = str(resource_meta.get("resource_name") or "")[:160]
+        raw_scopes = resource_meta.get("scopes_supported")
+        if isinstance(raw_scopes, list):
+            scopes = [str(scope)[:120] for scope in raw_scopes[:30] if scope]
+        raw_resource = resource_meta.get("resource")
+        if isinstance(raw_resource, str) and raw_resource.strip():
+            try:
+                resource_url = await _validate_mcp_url_target(
+                    raw_resource, require_https=require_https
+                )
+            except ValueError:
+                return None
 
     if not auth_servers:
         auth_servers = [origin]
 
     for auth_server in auth_servers[:2]:
         base_as = auth_server.rstrip("/")
-        for as_path in ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"]:
+        for as_path in [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/openid-configuration",
+        ]:
             try:
-                r_as = await client.get(f"{base_as}{as_path}", timeout=5.0)
-                if r_as.status_code == 200:
-                    as_meta = r_as.json()
-                    if isinstance(as_meta, dict) and as_meta.get("authorization_endpoint"):
-                        if not resource_name:
-                            resource_name = as_meta.get("client_name") or (
-                                "Notion MCP" if "notion" in mcp_url.lower() else "MCP Service"
-                            )
-                        return {
-                            "requires_oauth": True,
-                            "resource": (resource_meta.get("resource") if resource_meta else mcp_url) or mcp_url,
-                            "resource_name": resource_name,
-                            "authorization_server": auth_server,
-                            "authorization_endpoint": as_meta["authorization_endpoint"],
-                            "token_endpoint": as_meta.get("token_endpoint") or f"{base_as}/token",
-                            "registration_endpoint": as_meta.get("registration_endpoint"),
-                            "revocation_endpoint": as_meta.get("revocation_endpoint"),
-                            "scopes": scopes or as_meta.get("scopes_supported") or ["default"],
-                            "code_challenge_methods_supported": as_meta.get(
-                                "code_challenge_methods_supported", ["S256"]
-                            ),
-                        }
+                r_as = await client.get(
+                    f"{base_as}{as_path}",
+                    timeout=5.0,
+                    follow_redirects=False,
+                )
+                if r_as.status_code != 200:
+                    continue
+                as_meta = r_as.json()
+                if not isinstance(as_meta, dict):
+                    continue
+                raw_authorization_endpoint = as_meta.get("authorization_endpoint")
+                raw_token_endpoint = as_meta.get("token_endpoint")
+                if not isinstance(raw_authorization_endpoint, str) or not isinstance(raw_token_endpoint, str):
+                    continue
+                authorization_endpoint = await _validate_mcp_url_target(
+                    raw_authorization_endpoint, require_https=require_https
+                )
+                token_endpoint = await _validate_mcp_url_target(
+                    raw_token_endpoint, require_https=require_https
+                )
+                registration_endpoint = as_meta.get("registration_endpoint")
+                revocation_endpoint = as_meta.get("revocation_endpoint")
+                if isinstance(registration_endpoint, str):
+                    try:
+                        registration_endpoint = await _validate_mcp_url_target(
+                            registration_endpoint, require_https=require_https
+                        )
+                    except ValueError:
+                        registration_endpoint = None
+                else:
+                    registration_endpoint = None
+                if isinstance(revocation_endpoint, str):
+                    try:
+                        revocation_endpoint = await _validate_mcp_url_target(
+                            revocation_endpoint, require_https=require_https
+                        )
+                    except ValueError:
+                        revocation_endpoint = None
+                else:
+                    revocation_endpoint = None
+
+                if not resource_name:
+                    resource_name = str(as_meta.get("client_name") or "")[:160] or (
+                        "Notion MCP" if "notion" in safe_mcp_url.lower() else "MCP Service"
+                    )
+                return {
+                    "requires_oauth": True,
+                    "resource": resource_url,
+                    "resource_name": resource_name,
+                    "authorization_server": auth_server,
+                    "authorization_endpoint": authorization_endpoint,
+                    "token_endpoint": token_endpoint,
+                    "registration_endpoint": registration_endpoint,
+                    "revocation_endpoint": revocation_endpoint,
+                    "scopes": scopes or as_meta.get("scopes_supported") or ["default"],
+                    "code_challenge_methods_supported": as_meta.get(
+                        "code_challenge_methods_supported", ["S256"]
+                    ),
+                }
             except Exception:
                 continue
-
-    if "notion.com" in mcp_url.lower():
-        return {
-            "requires_oauth": True,
-            "resource": mcp_url,
-            "resource_name": "Notion MCP (Beta)",
-            "authorization_server": "https://mcp.notion.com",
-            "authorization_endpoint": "https://mcp.notion.com/authorize",
-            "token_endpoint": "https://mcp.notion.com/token",
-            "registration_endpoint": "https://mcp.notion.com/register",
-            "scopes": ["default"],
-            "code_challenge_methods_supported": ["S256"],
-        }
-
     return None
-
-
-async def register_mcp_oauth_client(
-    client: httpx.AsyncClient,
-    registration_endpoint: str,
-    redirect_uri: str,
-    client_name: str = "Orbit Agent",
-    user_id: str = "",
-) -> Tuple[str, Optional[str]]:
-    """Dynamically register an OAuth client (RFC 7591) for an MCP authorization server."""
-    cache_key = (user_id, registration_endpoint, redirect_uri)
-    if cache_key in _DYN_REG_CACHE:
-        return _DYN_REG_CACHE[cache_key]
-
-    body = {
-        "client_name": client_name,
-        "redirect_uris": [redirect_uri],
-        "grant_types": ["authorization_code", "refresh_token"],
-        "response_types": ["code"],
-    }
-    r = await client.post(registration_endpoint, json=body, timeout=8.0)
-    if r.status_code not in (200, 201):
-        raise RuntimeError(f"Client registration failed with HTTP {r.status_code}: {r.text[:200]}")
-    data = r.json()
-    client_id = data.get("client_id")
-    client_secret = data.get("client_secret")
-    if not client_id:
-        raise RuntimeError("No client_id returned in registration response.")
-    _DYN_REG_CACHE[cache_key] = (str(client_id), str(client_secret) if client_secret else None)
-    return _DYN_REG_CACHE[cache_key]
-
-
-async def exchange_mcp_oauth_code(
-    client: httpx.AsyncClient,
-    token_endpoint: str,
-    code: str,
-    redirect_uri: str,
-    code_verifier: str,
-    client_id: str,
-    client_secret: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Exchange OAuth authorization code for Bearer access token (RFC 6749 & RFC 7636)."""
-    base_data = {
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": redirect_uri,
-        "code_verifier": code_verifier,
-    }
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/x-www-form-urlencoded",
-    }
-
-    # RFC 6749 Section 2.3.1: client_secret_basic sends HTTP Basic auth header
-    # and MUST NOT repeat client_id or client_secret in the form body.
-    if client_secret:
-        auth = (client_id, client_secret)
-        r = await client.post(
-            token_endpoint, data=base_data, headers=headers, auth=auth, timeout=14.0
-        )
-    else:
-        # Public client (PKCE only): client_id in form body
-        public_data = {**base_data, "client_id": client_id}
-        r = await client.post(
-            token_endpoint, data=public_data, headers=headers, timeout=14.0
-        )
-
-    # Fallback to client_secret_post (credentials in form body without Basic auth)
-    if r.status_code not in (200, 201) and client_secret:
-        post_data = {**base_data, "client_id": client_id, "client_secret": client_secret}
-        r_post = await client.post(
-            token_endpoint, data=post_data, headers=headers, timeout=14.0
-        )
-        if r_post.status_code in (200, 201):
-            r = r_post
-
-    if r.status_code not in (200, 201):
-        raise RuntimeError(f"Token exchange failed with HTTP {r.status_code}: {r.text[:300]}")
-    payload = r.json()
-    if not isinstance(payload, dict) or "access_token" not in payload:
-        raise RuntimeError("MCP token response missing access_token.")
-    return payload
-
-
-async def refresh_mcp_oauth_token(
-    client: httpx.AsyncClient,
-    token_endpoint: str,
-    refresh_token: str,
-    client_id: str,
-    client_secret: Optional[str] = None,
-) -> Dict[str, Any]:
-    """Refresh an expired OAuth access token using a refresh token (RFC 6749 Section 6)."""
-    base_data = {
-        "grant_type": "refresh_token",
-        "refresh_token": refresh_token,
-    }
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/x-www-form-urlencoded",
-    }
-
-    if client_secret:
-        auth = (client_id, client_secret)
-        r = await client.post(
-            token_endpoint, data=base_data, headers=headers, auth=auth, timeout=14.0
-        )
-    else:
-        public_data = {**base_data, "client_id": client_id}
-        r = await client.post(
-            token_endpoint, data=public_data, headers=headers, timeout=14.0
-        )
-
-    if r.status_code not in (200, 201) and client_secret:
-        post_data = {**base_data, "client_id": client_id, "client_secret": client_secret}
-        r_post = await client.post(
-            token_endpoint, data=post_data, headers=headers, timeout=14.0
-        )
-        if r_post.status_code in (200, 201):
-            r = r_post
-
-    if r.status_code not in (200, 201):
-        raise RuntimeError(f"Token refresh failed with HTTP {r.status_code}: {r.text[:300]}")
-    payload = r.json()
-    if not isinstance(payload, dict) or "access_token" not in payload:
-        raise RuntimeError("MCP token refresh response missing access_token.")
-    return payload
-
-
-async def revoke_mcp_oauth_token(
-    client: httpx.AsyncClient,
-    revocation_endpoint: str,
-    token: str,
-    client_id: Optional[str] = None,
-    client_secret: Optional[str] = None,
-    token_type_hint: str = "access_token",
-) -> bool:
-    """Revoke an OAuth token via RFC 7009 revocation endpoint."""
-    if not revocation_endpoint or not token:
-        return False
-    data: Dict[str, str] = {"token": token, "token_type_hint": token_type_hint}
-    headers = {"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"}
-    try:
-        if client_id and client_secret:
-            r = await client.post(
-                revocation_endpoint, data=data, headers=headers, auth=(client_id, client_secret), timeout=8.0
-            )
-        else:
-            if client_id:
-                data["client_id"] = client_id
-            r = await client.post(revocation_endpoint, data=data, headers=headers, timeout=8.0)
-        return r.status_code in (200, 204)
-    except Exception:
-        return False
-
-
-
-from datetime import timedelta
-from langchain_mcp_adapters.client import MultiServerMCPClient
-from langchain_mcp_adapters.tools import load_mcp_tools
 
 
 def _unwrap_mcp_exception(exc: BaseException) -> Tuple[Optional[int], str, Optional[httpx.Response]]:
@@ -830,7 +728,7 @@ async def probe_mcp_server(
                 result["tools"] = [_langchain_tool_to_dict(t) for t in lc_tools if getattr(t, "name", None)]
 
                 try:
-                    async with httpx.AsyncClient(timeout=3.0, follow_redirects=True) as http_client:
+                    async with httpx.AsyncClient(timeout=3.0, follow_redirects=False, trust_env=False) as http_client:
                         oauth_resp = await http_client.get(_protected_resource_url(url), timeout=3.0)
                         if oauth_resp.status_code == 200 and "authorization_servers" in oauth_resp.text:
                             result["signin_settings_status"] = "Available"
@@ -859,7 +757,7 @@ async def probe_mcp_server(
                         },
                     }
                     async with httpx.AsyncClient(
-                        timeout=timeout, follow_redirects=False
+                        timeout=timeout, follow_redirects=False, trust_env=False
                     ) as status_client:
                         status_response = await status_client.post(
                             url, headers=headers, json=initialize_probe
@@ -882,7 +780,7 @@ async def probe_mcp_server(
                 result["detected_auth"] = "now"
                 result["signin_settings_status"] = "Detected"
                 try:
-                    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as http_client:
+                    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as http_client:
                         oauth_meta = await discover_mcp_oauth_metadata(http_client, url, www_auth)
                 except Exception:
                     oauth_meta = None
