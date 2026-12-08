@@ -516,7 +516,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
     )
     assert good_probe.status_code == 200
     probe_data = good_probe.json()
-    assert probe_data["reachable"] is True, probe_data
+    assert probe_data["reachable"] is True, json.dumps(probe_data, sort_keys=True)
     assert probe_data["status_code"] == 200
     assert len(probe_data["tools"]) == 2
     assert probe_data["tools"][0]["readOnlyHint"] is True
