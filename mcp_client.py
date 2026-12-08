@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import re
+import socket
 import time
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
@@ -195,6 +196,78 @@ def validate_mcp_url(
         _check_ip_allowed(ip_obj, allow_private=allow_private)
 
     return trimmed
+
+
+async def _validate_mcp_url_target(
+    raw_url: str,
+    *,
+    allow_private: bool = False,
+    require_https: bool = False,
+    dns_timeout: float = 3.0,
+) -> str:
+    """Validate URL syntax and reject hostnames resolving to non-public IPs."""
+    url = validate_mcp_url(
+        raw_url,
+        allow_private=allow_private,
+        require_https=require_https,
+    )
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        ipaddress.ip_address(hostname)
+        return url  # Literal addresses were already checked by validate_mcp_url.
+    except ValueError:
+        pass
+
+    if allow_private:
+        return url
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        records = await asyncio.wait_for(
+            asyncio.to_thread(
+                socket.getaddrinfo,
+                hostname,
+                port,
+                0,
+                socket.SOCK_STREAM,
+            ),
+            timeout=max(0.1, min(float(dns_timeout), 10.0)),
+        )
+    except asyncio.TimeoutError as exc:
+        raise ValueError("MCP hostname DNS lookup timed out.") from exc
+    except OSError as exc:
+        raise ValueError("MCP hostname could not be resolved.") from exc
+
+    addresses = {
+        str(record[4][0]).split("%", 1)[0]
+        for record in records
+        if len(record) > 4 and record[4]
+    }
+    if not addresses:
+        raise ValueError("MCP hostname did not resolve to an IP address.")
+    for address in addresses:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError as exc:
+            raise ValueError("MCP hostname returned an invalid IP address.") from exc
+        _check_ip_allowed(ip, allow_private=False)
+    return url
+
+
+def _mcp_httpx_client_factory(
+    headers: Optional[Dict[str, str]] = None,
+    timeout: Optional[httpx.Timeout] = None,
+    auth: Optional[httpx.Auth] = None,
+) -> httpx.AsyncClient:
+    """Create an MCP HTTP client without environment proxies or redirect following."""
+    return httpx.AsyncClient(
+        headers=headers,
+        timeout=timeout,
+        auth=auth,
+        follow_redirects=False,
+        trust_env=False,
+    )
 
 
 def _base_mcp_headers(custom_headers: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -648,6 +721,7 @@ def _build_mcp_connection(
             "headers": headers,
             "timeout": float(timeout),
             "sse_read_timeout": max(float(timeout), 30.0),
+            "httpx_client_factory": _mcp_httpx_client_factory,
         }
     return {
         "transport": "streamable_http",
@@ -655,6 +729,7 @@ def _build_mcp_connection(
         "headers": headers,
         "timeout": timedelta(seconds=float(timeout)),
         "sse_read_timeout": timedelta(seconds=max(float(timeout), 30.0)),
+        "httpx_client_factory": _mcp_httpx_client_factory,
     }
 
 
@@ -712,7 +787,7 @@ async def probe_mcp_server(
     allow_private: bool = False,
 ) -> Dict[str, Any]:
     """Probe an MCP endpoint using langchain-mcp-adapters and discover tools/auth."""
-    url = validate_mcp_url(mcp_url, allow_private=allow_private)
+    url = await _validate_mcp_url_target(mcp_url, allow_private=allow_private)
     headers = _base_mcp_headers(custom_headers)
 
     result: Dict[str, Any] = {
@@ -849,7 +924,7 @@ async def connect_and_list_mcp_tools(
     allow_private: bool = False,
 ) -> Dict[str, Any]:
     """Connect to a remote MCP server via langchain-mcp-adapters and list tools."""
-    url = validate_mcp_url(mcp_url, allow_private=allow_private)
+    url = await _validate_mcp_url_target(mcp_url, allow_private=allow_private)
     headers = _base_mcp_headers(custom_headers)
 
     for transport in ("streamable_http", "sse"):
@@ -894,7 +969,7 @@ async def call_mcp_tool(
     allow_private: bool = False,
 ) -> str:
     """Invoke a remote MCP tool via langchain-mcp-adapters."""
-    url = validate_mcp_url(mcp_url, allow_private=allow_private)
+    url = await _validate_mcp_url_target(mcp_url, allow_private=allow_private)
     headers = _base_mcp_headers(custom_headers)
 
     last_exc: Optional[BaseException] = None
