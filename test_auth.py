@@ -249,9 +249,10 @@ def test_cross_user_isolation(isolated_env):
     finally:
         server.marketplace.clear_all_skills()
 
-    # SPA routes render HTML while unknown /auth API paths return JSON 404
-    assert client_a.get("/login").status_code == 200
-    assert "text/html" in client_a.get("/signup").headers["content-type"]
+    # Login/signup routes are owned by the Vercel SPA, not the FastAPI API service.
+    # Unknown API paths must remain JSON 404s rather than falling through to HTML.
+    assert client_a.get("/login").status_code == 404
+    assert client_a.get("/signup").status_code == 404
     assert client_a.get("/auth/nonexistent").status_code == 404
 
 
