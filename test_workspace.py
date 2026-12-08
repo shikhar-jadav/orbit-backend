@@ -346,9 +346,15 @@ def test_server_workspace_endpoints(tmp_path, monkeypatch, postgres_database):
     from fastapi.testclient import TestClient
     import server
     import workspace
+    from conftest import MemoryObjectStorage
 
     original_store = server.chat_store
+    original_object_storage = server.object_storage
+    original_workspace_storage = workspace._workspace_storage
     server.chat_store = PostgresChatStore(postgres_database)
+    storage = MemoryObjectStorage()
+    server.object_storage = storage
+    workspace.configure_workspace_storage(storage)
     monkeypatch.setattr(workspace, "WORKSPACE_ROOT", tmp_path / "workspaces")
     client = TestClient(server.app)
 
@@ -470,6 +476,8 @@ def test_server_workspace_endpoints(tmp_path, monkeypatch, postgres_database):
         assert "attachment" in dl_res.headers.get("content-disposition", "")
     finally:
         server.chat_store = original_store
+        server.object_storage = original_object_storage
+        workspace.configure_workspace_storage(original_workspace_storage)
 
 
 def test_multi_format_previews():
