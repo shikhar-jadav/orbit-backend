@@ -2577,11 +2577,19 @@ async def retry_task_endpoint(
     if task["status"] not in (TaskStatus.FAILED, TaskStatus.CANCELLED):
         raise HTTPException(status_code=400, detail="Only failed or cancelled tasks can be retried.")
 
-    task_store.update_task_status(
-        task_id,
-        status=TaskStatus.QUEUED,
-        increment_retry=True,
-    )
+    recovery = (task.get("error") or {}).get("recovery")
+    if recovery == "interrupted_after_restart":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This task was interrupted during a backend restart and may have performed "
+                "external actions. Orbit will not replay it. Verify those actions, then start a new task."
+            ),
+        )
+
+    retried = task_store.retry_task(task_id)
+    if not retried:
+        raise HTTPException(status_code=409, detail="Task state changed; retry was not queued.")
     task_engine._wake_event.set()
     return {"status": "requeued", "task_id": task_id}
 
