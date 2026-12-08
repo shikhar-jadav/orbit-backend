@@ -516,7 +516,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
     )
     assert good_probe.status_code == 200
     probe_data = good_probe.json()
-    assert probe_data["reachable"] is True
+    assert probe_data["reachable"] is True, probe_data
     assert probe_data["status_code"] == 200
     assert len(probe_data["tools"]) == 2
     assert probe_data["tools"][0]["readOnlyHint"] is True
@@ -757,6 +757,10 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
                 decision=decision,
             )
             assert resolved is not None
+            assert resolved["execution_state"] == "approved"
+            assert store.get_execution_checkpoint(
+                approval_id, user_id=alice["user_id"]
+            )["state"] == "approved"
             active_interrupts[approval_id].set_result(decision)
 
     assert approval_id
@@ -1051,6 +1055,8 @@ async def test_chat_stream_interrupt_pause_and_resume_same_loop(isolated_env, mo
         decision=decision,
     )
     assert resolved is not None
+    assert resolved["execution_state"] == "approved"
+    assert store.get_execution_checkpoint(interrupt_captured, user_id=user_id)["state"] == "approved"
     fut.set_result(decision)
 
     # Await completion of the stream
