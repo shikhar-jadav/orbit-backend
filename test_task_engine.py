@@ -30,6 +30,7 @@ class DummyAgent:
         target_user_id=None,
         chat_store=None,
         active_interrupts=None,
+        **kwargs,
     ):
         yield {
             "type": "provider_selected",
