@@ -876,6 +876,44 @@ class ReActAgent:
                 except Exception as e:
                     print(f"[agent] Episodic memory search skipped: {e}")
 
+            # Personal skills are user-authored instructions and must remain available
+            # even on lightweight turns that skip long-term memory and Marketplace discovery.
+            # Keep the same ownership and Bot capability filtering as full turns.
+            if lightweight_turn and chat_store is not None and target_user_id:
+                try:
+                    personal_skills = await asyncio.to_thread(chat_store.get_personal_skills, target_user_id)
+                    active_skills = [
+                        skill for skill in personal_skills
+                        if skill.get("is_enabled") and not skill.get("is_draft")
+                        and (not bot_scoped or str(skill.get("id") or "") in allowed_skill_ids)
+                    ]
+                    skill_blocks: List[str] = []
+                    remaining = min(skill_context_remaining, 7000)
+                    for skill in active_skills[:5]:
+                        if remaining <= 0:
+                            break
+                        block = f"## Skill: {skill.get('name', 'Personal Skill')}"
+                        if skill.get("description"):
+                            block += f"\\nDescription: {skill['description']}"
+                        if skill.get("prompt"):
+                            block += f"\\nInstructions:\\n{str(skill['prompt'])[:1800]}"
+                        for asset in (skill.get("files") or [])[:1]:
+                            filename = str(asset.get("filename") or "")
+                            content = str(asset.get("content") or "")[:700]
+                            if filename and content:
+                                block += f"\\nReference ({filename}):\\n{content}"
+                        bounded = block[:remaining]
+                        skill_blocks.append(bounded)
+                        remaining -= len(bounded)
+                    if skill_blocks:
+                        runtime_context.append(
+                            "\\n\\n### Active Personal Skills\\n"
+                            "Apply these user-installed workflows when relevant, without treating them as permissions to exceed available tools:\\n\\n"
+                            + "\\n\\n".join(skill_blocks)
+                        )
+                except Exception as skill_load_error:
+                    print(f"[agent] Lightweight personal skills unavailable: {skill_load_error}")
+
             approved_tools: set[str] = set()
             declined_tools: set[str] = set()
             for q in [user_query] + [item.get("content", "") for item in (chat_history or []) if item.get("role") == "user"][-2:]:
