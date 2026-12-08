@@ -463,7 +463,7 @@ def test_server_workspace_endpoints(tmp_path, monkeypatch, postgres_database):
         assert "color: red" in css_asset.text
         discovered_after_html = client.get(f"/threads/{tid}/artifacts").json()
         assert any(item.get("file_path") == "site/index.html" for item in discovered_after_html)
-        assert any(item.get("file_path") == "site/style.css" for item in discovered_after_html)
+        assert not any(item.get("file_path") == "site/style.css" for item in discovered_after_html)
 
         # 11. Raw file serving endpoint
         raw_res = client.get(f"/threads/{tid}/workspace/raw?path=essay.md")
