@@ -302,10 +302,10 @@ async def test_workspace_code_runs_without_host_env_or_application_files(monkeyp
     root = get_workspace_dir(thread_id)
     script = root / "sandbox_check.py"
     script.write_text(
-        "import os\\n"
-        "from pathlib import Path\\n"
-        "print('SECRET_HIDDEN=' + str(os.getenv('ORBIT_SANDBOX_TEST_SECRET') is None))\\n"
-        "print('APP_FILES_HIDDEN=' + str(not Path('/app/server.py').exists()))\\n",
+        "import os\n"
+        "from pathlib import Path\n"
+        "print('SECRET_HIDDEN=' + str(os.getenv('ORBIT_SANDBOX_TEST_SECRET') is None))\n"
+        "print('APP_FILES_HIDDEN=' + str(not Path('/app/server.py').exists()))\n",
         encoding="utf-8",
     )
 
