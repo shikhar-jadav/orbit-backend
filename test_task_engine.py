@@ -20,6 +20,7 @@ class DummyAgent:
     def __init__(self):
         self.should_fail = False
         self.should_interrupt = False
+        self.last_interrupt_owners = None
 
     async def astream_run(
         self,
@@ -30,6 +31,7 @@ class DummyAgent:
         target_user_id=None,
         chat_store=None,
         active_interrupts=None,
+        active_interrupt_owners=None,
         **kwargs,
     ):
         yield {
@@ -41,6 +43,9 @@ class DummyAgent:
             req_id = "req-test-1"
             fut = asyncio.get_running_loop().create_future()
             active_interrupts[req_id] = fut
+            if active_interrupt_owners is not None:
+                active_interrupt_owners[req_id] = str(target_user_id or "")
+            self.last_interrupt_owners = active_interrupt_owners
             yield {
                 "type": "interrupt",
                 "data": {
@@ -144,14 +149,20 @@ class TestTaskEngine(unittest.IsolatedAsyncioTestCase):
         task = self.store.create_task("user_123", {"message": "Crashed run"})
         self.store.update_task_status(task["id"], status=TaskStatus.RUNNING)
 
-        # New engine / server startup detects and requeues it
-        recovered = self.store.recover_orphaned_tasks()
-        self.assertEqual(len(recovered), 1)
-        self.assertEqual(recovered[0]["id"], task["id"])
+        # Startup must not replay a task whose side effects may already have run.
+        waiting = self.store.create_task("user_123", {"message": "Waiting approval"})
+        self.store.update_task_status(waiting["id"], status=TaskStatus.WAITING_APPROVAL)
 
-        recovered_task = self.store.get_task(task["id"])
-        self.assertEqual(recovered_task["status"], TaskStatus.QUEUED)
-        self.assertEqual(recovered_task["retry_count"], 1)
+        recovered = self.store.recover_orphaned_tasks()
+        self.assertEqual({item["id"] for item in recovered}, {task["id"], waiting["id"]})
+
+        for task_id in (task["id"], waiting["id"]):
+            recovered_task = self.store.get_task(task_id)
+            self.assertEqual(recovered_task["status"], TaskStatus.FAILED)
+            self.assertIn("did not replay", recovered_task["error"]["error"])
+            self.assertEqual(recovered_task["retry_count"], 0)
+            events = self.store.get_task_events(task_id)
+            self.assertEqual(events[-1]["event_type"], TaskEventType.TASK_FAILED)
 
     async def test_worker_end_to_end_execution(self):
         self.engine.start()
@@ -201,6 +212,10 @@ class TestTaskEngine(unittest.IsolatedAsyncioTestCase):
 
             waiting_task = self.store.get_task(task["id"])
             self.assertEqual(waiting_task["status"], TaskStatus.WAITING_APPROVAL)
+            self.assertEqual(
+                self.dummy_agent.last_interrupt_owners["req-test-1"],
+                "user_approval",
+            )
 
             # Resume with approval
             resumed = self.engine.resume_task(task["id"], {"action": "approve"})
@@ -227,6 +242,41 @@ class TestTaskEngine(unittest.IsolatedAsyncioTestCase):
 
         cur = self.store.get_task(task["id"])
         self.assertEqual(cur["status"], TaskStatus.CANCELLED)
+
+    async def test_cancellation_during_approval_stays_cancelled(self):
+        self.dummy_agent.should_interrupt = True
+        self.engine.start()
+        try:
+            task = self.engine.enqueue_task(
+                user_id="user_cancel_approval",
+                input_data={"message": "Cancel while waiting for approval"},
+            )
+            for _ in range(50):
+                await asyncio.sleep(0.05)
+                current = self.store.get_task(task["id"])
+                if current["status"] == TaskStatus.WAITING_APPROVAL:
+                    break
+            self.assertEqual(
+                self.store.get_task(task["id"])["status"],
+                TaskStatus.WAITING_APPROVAL,
+            )
+
+            self.assertTrue(self.engine.cancel_task(task["id"]))
+            for _ in range(50):
+                await asyncio.sleep(0.05)
+                current = self.store.get_task(task["id"])
+                if current["status"] in TaskStatus.TERMINAL:
+                    break
+            self.assertEqual(
+                self.store.get_task(task["id"])["status"],
+                TaskStatus.CANCELLED,
+            )
+            self.assertEqual(
+                self.store.get_task_events(task["id"])[-1]["event_type"],
+                TaskEventType.TASK_CANCELLED,
+            )
+        finally:
+            await self.engine.stop()
 
 
 if __name__ == "__main__":
