@@ -246,7 +246,7 @@ class TaskStore:
                 """
                 SELECT * FROM task_events
                 WHERE task_id = %s
-                ORDER BY created_at ASC, rowid ASC
+                ORDER BY event_seq ASC
                 """,
                 (task_id,),
             ).fetchall()
