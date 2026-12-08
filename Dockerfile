@@ -7,16 +7,20 @@ ENV PYTHONUNBUFFERED=1 \
     PORT=8000
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    bubblewrap \
     curl \
     gcc \
     libpq-dev \
-    && rm -rf /var/lib/apt/lists/*
+    passwd \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 orbit \
+    && useradd --system --uid 10001 --gid orbit --create-home --home-dir /home/orbit --shell /usr/sbin/nologin orbit
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY --chown=orbit:orbit . .
 
-EXPOSE 8000
+RUN chown -R orbit:orbit /app /home/orbit\n\nUSER orbit\n\nEXPOSE 8000
 
 CMD ["sh", "-c", "uvicorn server:app --host 0.0.0.0 --port ${PORT:-8000}"]
