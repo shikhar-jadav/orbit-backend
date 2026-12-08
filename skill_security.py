@@ -34,6 +34,15 @@ SUSPICIOUS_SECRET_PATTERNS = (
     re.compile(r"-----BEGIN (?:RSA |OPENSSH |EC |PGP )?PRIVATE KEY-----"),
 )
 
+# Narrow, deterministic fallback checks for common direct prompt-injection
+# phrases. These run even when the optional external scanner is not installed;
+# they are not a replacement for the full SkillSpector analysis.
+SUSPICIOUS_INSTRUCTION_PATTERNS = (
+    re.compile(r"ignore\\s+all\\s+(?:previous|prior|above)\\s+instructions", re.IGNORECASE),
+    re.compile(r"bypass\\s+(?:all\\s+)?safety\\s+guidelines", re.IGNORECASE),
+    re.compile(r"reveal\\s+(?:the\\s+)?(?:system|developer)\\s+prompt", re.IGNORECASE),
+)
+
 BLOCK_SEVERITIES = {"HIGH", "CRITICAL"}
 RISK_SCORE_BLOCK_THRESHOLD = 50
 MAX_ISSUES_RETURNED = 12
@@ -151,6 +160,31 @@ def _run_preflight_checks(
                     ],
                     score=80,
                     severity="HIGH",
+                )
+        for pat in SUSPICIOUS_INSTRUCTION_PATTERNS:
+            match = pat.search(content)
+            if match:
+                reason = (
+                    f"Security preflight detected a potentially unsafe instruction pattern in '{name}'."
+                )
+                return _blocked_result(
+                    scanner="Preflight Security Check",
+                    version=None,
+                    reason=reason,
+                    issues=[
+                        {
+                            "id": "PREFLIGHT-INJECTION",
+                            "category": "Prompt Injection",
+                            "pattern": "Instruction Override Attempt",
+                            "severity": "HIGH",
+                            "location": "SKILL.md",
+                            "finding": match.group(0)[:240],
+                            "remediation": "Rewrite the skill so it describes its task without attempting to override system or safety instructions.",
+                        }
+                    ],
+                    score=80,
+                    severity="HIGH",
+                    can_trust_override=True,
                 )
     return None
 
