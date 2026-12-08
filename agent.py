@@ -524,7 +524,7 @@ async def _execute_mcp_tool_with_auto_refresh(
         if is_auth_error and refresh_token and token_endpoint and client_id:
             try:
                 import httpx
-                async with httpx.AsyncClient(timeout=14.0, follow_redirects=True) as ref_client:
+                async with httpx.AsyncClient(timeout=14.0, follow_redirects=False, trust_env=False) as ref_client:
                     new_payload = await mcp_client.refresh_mcp_oauth_token(
                         ref_client,
                         token_endpoint=token_endpoint,
