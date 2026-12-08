@@ -427,7 +427,9 @@ def test_admin_user_controls_and_account_deletion_cascade(isolated_env):
     assert up.status_code == 200
     ws_dir = ws_root / tid
     assert ws_dir.is_dir()
-    assert len(storage.objects) == 1
+    assert any(key.startswith("uploads/") for key in storage.objects)
+    assert any(key.startswith("workspaces/") and key.endswith("/temp.py") for key in storage.objects)
+    assert any(key.startswith("workspaces/") and key.endswith("/inputs/note.txt") for key in storage.objects)
 
     # Wrong password rejected
     assert (
