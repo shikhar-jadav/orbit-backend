@@ -438,6 +438,29 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
         async def __aexit__(self, exc_type, exc, tb):
             return False
 
+        def build_request(self, method, url, headers=None, json=None, content=None, **kwargs):
+            request = httpx.Request(
+                method,
+                url,
+                headers=headers,
+                json=json,
+                content=content if json is None else None,
+            )
+            request.extensions["orbit_test_json"] = json
+            return request
+
+        async def send(self, request, stream=False, **kwargs):
+            return self.stream(
+                request.method,
+                str(request.url),
+                headers=request.headers,
+                json=request.extensions.get("orbit_test_json"),
+            )
+
+        async def request(self, method, url, **kwargs):
+            request = self.build_request(method, url, **kwargs)
+            return await self.send(request)
+
         def stream(self, method, url, headers=None, json=None):
             if headers:
                 self.captured_headers.append(dict(headers))
