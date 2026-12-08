@@ -695,49 +695,6 @@ async def probe_mcp_server(
     url = validate_mcp_url(mcp_url, allow_private=allow_private)
     headers = _base_mcp_headers(custom_headers)
 
-    # Adapter exception wrappers differ between releases and can discard the
-    # underlying HTTP status. Read the initial handshake response once so endpoint
-    # errors (notably 404/5xx) remain visible to the caller. A 405 is a normal signal
-    # to try the legacy SSE transport; auth errors are left to the OAuth handler below.
-    initialize_probe = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "Orbit", "version": "1.0"},
-        },
-    }
-    try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as preflight_client:
-            async with preflight_client.stream(
-                "POST", url, headers=headers, json=initialize_probe
-            ) as preflight_response:
-                preflight_status = int(preflight_response.status_code)
-                if preflight_status >= 400 and preflight_status not in {401, 403, 405}:
-                    result = {
-                        "url": url,
-                        "reachable": False,
-                        "status_code": preflight_status,
-                        "connect_status": "error",
-                        "connect_detail": str(getattr(preflight_response, "reason_phrase", "") or preflight_status),
-                        "signin_settings_status": "Skipped",
-                        "signin_provider_status": "Skipped",
-                        "detected_auth": "none",
-                        "can_continue_manually": True,
-                        "handshake_ok": False,
-                        "transport": "streamable_http",
-                        "server_info": None,
-                        "tools": [],
-                        "oauth_metadata": None,
-                        "error": f"Server returned HTTP {preflight_status}.",
-                    }
-                    return result
-    except Exception:
-        # The MCP adapter below remains responsible for normal handshake errors.
-        pass
-
     result: Dict[str, Any] = {
         "url": url,
         "reachable": False,
@@ -790,6 +747,35 @@ async def probe_mcp_server(
         except BaseException as exc:
             last_exc = exc
             status, msg, resp = _unwrap_mcp_exception(exc)
+            # MCP adapter releases sometimes wrap/drop HTTPStatusError details in an
+            # ExceptionGroup. Only when the normal handshake fails, make one direct
+            # non-following POST to recover the endpoint status. Successful sessions
+            # are not probed twice, avoiding interference with streaming transports.
+            if status is None and transport == "streamable_http":
+                try:
+                    initialize_probe = {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "Orbit", "version": "1.0"},
+                        },
+                    }
+                    async with httpx.AsyncClient(
+                        timeout=timeout, follow_redirects=False
+                    ) as status_client:
+                        status_response = await status_client.post(
+                            url, headers=headers, json=initialize_probe
+                        )
+                    recovered_status = int(status_response.status_code)
+                    if recovered_status >= 400:
+                        status = recovered_status
+                        resp = status_response
+                        msg = f"Server returned HTTP {recovered_status}."
+                except Exception:
+                    pass
             if status == 405 and transport == "streamable_http":
                 continue
             if status in (401, 403):
