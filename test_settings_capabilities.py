@@ -823,7 +823,13 @@ async def test_agent_and_chat_endpoint_use_personal_skills_schema_sanitization_a
 
     tool_ends = {e["data"]["tool"]: e["data"]["output"] for e in events if e["type"] == "tool_end"}
     assert tool_ends["search_docs"] == "MCP_OK:search_docs:python orchestration"
-    assert "Needs approval" in tool_ends["approval_tool"]
+    approval_events = [
+        event for event in events
+        if event.get("type") == "interrupt"
+        and event.get("data", {}).get("tool_name") == "approval_tool"
+    ]
+    assert len(approval_events) == 1
+    assert "MCP_OK:approval_tool:" in tool_ends["approval_tool"]
     assert captured["mcp_headers"] == {"X-API-Key": "alice-mcp-secret"}
 
     hitl_events = [e for e in events if e["type"] == "ask_question"]
