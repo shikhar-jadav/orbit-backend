@@ -516,6 +516,14 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
         self.original_uploads_dir = server.UPLOADS_DIR
         self.original_agent = server.agent
         self.original_manager = server.provider_manager
+        self.original_object_storage = server.object_storage
+        import workspace
+        self.original_workspace_storage = workspace._workspace_storage
+        from conftest import MemoryObjectStorage
+        self.test_object_storage = MemoryObjectStorage()
+        server.object_storage = self.test_object_storage
+        workspace.configure_workspace_storage(self.test_object_storage)
+        self.workspace_module = workspace
         self.test_database = IsolatedPostgresDatabase()
         self.temp_dir = tempfile.TemporaryDirectory()
         root = Path(self.temp_dir.name)
@@ -553,6 +561,8 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
         server.UPLOADS_DIR = self.original_uploads_dir
         server.agent = self.original_agent
         server.provider_manager = self.original_manager
+        server.object_storage = self.original_object_storage
+        self.workspace_module.configure_workspace_storage(self.original_workspace_storage)
         self.test_database.close()
         self.temp_dir.cleanup()
 
