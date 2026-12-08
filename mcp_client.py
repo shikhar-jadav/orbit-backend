@@ -425,7 +425,11 @@ async def register_mcp_oauth_client(
     if not owner:
         raise ValueError("A user id is required to isolate OAuth client registration.")
     endpoint = await _validate_mcp_url_target(registration_endpoint, require_https=True)
-    safe_redirect_uri = await _validate_mcp_url_target(redirect_uri, require_https=True)
+    # RFC 8252 permits loopback HTTP redirect URIs for native/local development.
+    # The token endpoint remains HTTPS-only and redirect_uri is supplied by Orbit.
+    safe_redirect_uri = await _validate_mcp_url_target(
+        redirect_uri, allow_private=True
+    )
     cache_key = (owner, endpoint, safe_redirect_uri)
     cached = _DYN_REG_CACHE.get(cache_key)
     if cached:
