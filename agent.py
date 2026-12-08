@@ -894,22 +894,22 @@ class ReActAgent:
                             break
                         block = f"## Skill: {skill.get('name', 'Personal Skill')}"
                         if skill.get("description"):
-                            block += f"\\nDescription: {skill['description']}"
+                            block += f"\nDescription: {skill['description']}"
                         if skill.get("prompt"):
-                            block += f"\\nInstructions:\\n{str(skill['prompt'])[:1800]}"
+                            block += f"\nInstructions:\n{str(skill['prompt'])[:1800]}"
                         for asset in (skill.get("files") or [])[:1]:
                             filename = str(asset.get("filename") or "")
                             content = str(asset.get("content") or "")[:700]
                             if filename and content:
-                                block += f"\\nReference ({filename}):\\n{content}"
+                                block += f"\nReference ({filename}):\n{content}"
                         bounded = block[:remaining]
                         skill_blocks.append(bounded)
                         remaining -= len(bounded)
                     if skill_blocks:
                         runtime_context.append(
-                            "\\n\\n### Active Personal Skills\\n"
-                            "Apply these user-installed workflows when relevant, without treating them as permissions to exceed available tools:\\n\\n"
-                            + "\\n\\n".join(skill_blocks)
+                            "\n\n### Active Personal Skills\n"
+                            "Apply these user-installed workflows when relevant, without treating them as permissions to exceed available tools:\n\n"
+                            + "\n\n".join(skill_blocks)
                         )
                 except Exception as skill_load_error:
                     print(f"[agent] Lightweight personal skills unavailable: {skill_load_error}")
