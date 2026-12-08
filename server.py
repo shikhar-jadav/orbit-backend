@@ -7533,10 +7533,8 @@ def get_auth_session(
     current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
 ):
     """Non-failing session check used to bootstrap the SPA login gate."""
-    global _HAS_USERS_CACHED
-    if _HAS_USERS_CACHED is None or not _HAS_USERS_CACHED:
-        _HAS_USERS_CACHED = chat_store.count_users() > 0
-    has_users = _HAS_USERS_CACHED
+    # Keep bootstrap state consistent after signup, deletion, admin disable, and DB restore.
+    has_users = chat_store.count_users() > 0
     email_otp_enabled = auth.is_email_otp_enabled()
     if not current_user:
         return {
@@ -8105,6 +8103,9 @@ async def admin_update_user(
 
     if payload.role is not None and payload.role not in {"admin", "member"}:
         raise HTTPException(status_code=422, detail="Role must be 'admin' or 'member'.")
+
+    if payload.is_active is False:
+        _invalidate_user_session_caches(target_user_id)
 
     updated = chat_store.update_user_admin_fields(
         target_user_id, role=payload.role, is_active=payload.is_active
