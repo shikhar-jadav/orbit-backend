@@ -13,7 +13,7 @@ permissions:
 jobs:
   backend-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       TEST_DATABASE_URL: postgresql://orbit:orbit_test_password@localhost:5432/orbit_test
     services:
@@ -61,23 +61,8 @@ jobs:
             memory_store.py mcp_client.py qdrant_vector.py chat_store.py task_engine.py \
             credential_vault.py policy_engine.py proactive_engine.py proactive_integrations.py
 
-      - name: Run approval, vault, integration and performance tests
+      - name: Run the complete Orbit application test suite
         run: |
-          python -m pytest -q -rs \
-            test_backend_performance.py \
-            test_security_hardening.py \
-            test_proactive_integrations.py \
-            test_proactive_api.py \
-            test_chat_store.py \
-            tests/test_bot_store.py \
-            tests/test_bot_group_runtime.py \
-            tests/test_durable_approval_recovery.py \
-            test_persistence_and_streaming.py \
-            test_rate_limit_failover.py \
-            test_proactive_engine.py \
-            test_rotation.py \
-            tests/test_custom_approval_rules.py
-
-      - name: Run focused bot capability regressions
-        run: |
-          python -m pytest -q -rs test_server.py -k "bot_thread_passes_isolated_identity_to_agent or bot_chat_stream_passes_capabilities_to_agent or BotCapabilityNormalization"
+          # Include every top-level application test module and the dedicated
+          # application tests/ directory, while excluding bundled .agents skills.
+          python -m pytest -q -rs test_*.py tests
