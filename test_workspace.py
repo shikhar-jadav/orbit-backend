@@ -296,6 +296,26 @@ async def test_workspace_code_execution():
 
 
 @pytest.mark.asyncio
+async def test_workspace_code_runs_without_host_env_or_application_files(monkeypatch):
+    thread_id = "test-thread-sandbox-isolation"
+    monkeypatch.setenv("ORBIT_SANDBOX_TEST_SECRET", "host-secret-must-not-leak")
+    root = get_workspace_dir(thread_id)
+    script = root / "sandbox_check.py"
+    script.write_text(
+        "import os\\n"
+        "from pathlib import Path\\n"
+        "print('SECRET_HIDDEN=' + str(os.getenv('ORBIT_SANDBOX_TEST_SECRET') is None))\\n"
+        "print('APP_FILES_HIDDEN=' + str(not Path('/app/server.py').exists()))\\n",
+        encoding="utf-8",
+    )
+
+    res = await run_code("sandbox_check.py", thread_id=thread_id)
+    assert res["status"] == "completed", res
+    assert "SECRET_HIDDEN=True" in res["stdout"]
+    assert "APP_FILES_HIDDEN=True" in res["stdout"]
+
+
+@pytest.mark.asyncio
 async def test_workspace_code_execution_timeout():
     thread_id = "test-thread-timeout"
     write_file("hang.py", "import time\ntime.sleep(5)\nprint('Done')\n", thread_id=thread_id)
