@@ -190,6 +190,25 @@ class TaskStore:
             updated = conn.execute("SELECT * FROM tasks WHERE id = %s", (task_id,)).fetchone()
             return self._row_to_task_dict(updated)
 
+    def retry_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+        """Requeue a retryable terminal task and clear its previous outcome."""
+        with self._connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE tasks
+                SET status = %s,
+                    result = NULL,
+                    error = NULL,
+                    started_at = NULL,
+                    completed_at = NULL,
+                    retry_count = retry_count + 1
+                WHERE id = %s AND status IN (%s, %s)
+                RETURNING *
+                """,
+                (TaskStatus.QUEUED, task_id, TaskStatus.FAILED, TaskStatus.CANCELLED),
+            ).fetchone()
+        return self._row_to_task_dict(row) if row else None
+
     def recover_orphaned_tasks(self) -> List[Dict[str, Any]]:
         """Fail interrupted tasks instead of replaying actions with uncertain side effects."""
         now = _utc_now()
