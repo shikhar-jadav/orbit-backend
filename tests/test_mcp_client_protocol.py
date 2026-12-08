@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import socket
 import sys
 from pathlib import Path
 
@@ -16,6 +17,12 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import mcp_client  # noqa: E402
+
+
+def _fake_public_dns(monkeypatch):
+    def fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port))]
+    monkeypatch.setattr(mcp_client.socket, "getaddrinfo", fake_getaddrinfo)
 
 
 @pytest.mark.parametrize(
@@ -56,6 +63,15 @@ def test_domains_containing_ssrf_keywords_are_allowed():
         assert mcp_client.validate_mcp_url(url) == url
 
 
+@pytest.mark.asyncio
+async def test_dns_resolved_private_mcp_targets_are_blocked(monkeypatch):
+    def private_dns(host, port, family=0, type=0, proto=0, flags=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port))]
+    monkeypatch.setattr(mcp_client.socket, "getaddrinfo", private_dns)
+    with pytest.raises(ValueError, match="private|loopback"):
+        await mcp_client._validate_mcp_url_target("https://evil.example/mcp")
+
+
 def test_pkce_pair_valid_s256():
     verifier, challenge = mcp_client.generate_pkce_pair()
     expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("utf-8")).digest()).decode("utf-8").rstrip("=")
@@ -65,6 +81,7 @@ def test_pkce_pair_valid_s256():
 
 @pytest.mark.asyncio
 async def test_streamable_http_init_pagination_and_tool_call(monkeypatch):
+    _fake_public_dns(monkeypatch)
     seen_methods = []
 
     def handler(request: httpx.Request) -> httpx.Response:
