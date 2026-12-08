@@ -320,7 +320,7 @@ async def test_workspace_code_execution_output_limit():
     thread_id = "test-thread-output-limit"
     write_file(
         "spam.py",
-        "while True:\\n    print('x' * 8192)\\n",
+        "while True:\n    print('x' * 8192)\n",
         thread_id=thread_id,
     )
     res = await run_code("spam.py", timeout_seconds=15, thread_id=thread_id)
@@ -334,7 +334,7 @@ async def test_workspace_code_execution_cancellation_propagates():
     thread_id = "test-thread-cancel"
     write_file(
         "wait.py",
-        "import time\\ntime.sleep(30)\\n",
+        "import time\ntime.sleep(30)\n",
         thread_id=thread_id,
     )
     running = asyncio.create_task(
