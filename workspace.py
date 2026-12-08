@@ -378,6 +378,19 @@ def list_workspace_artifacts(thread_id: Optional[str] = None) -> List[Dict[str, 
             continue
         artifacts.append(metadata)
 
+    # Assets referenced by an HTML entry point are part of that application,
+    # not independent deliverables in the artifact picker.
+    linked_assets = {
+        str(path)
+        for artifact in artifacts
+        if artifact.get("artifact_type") == "application"
+        for path, *_rest in (artifact.get("source_signature") or [])
+    }
+    artifacts = [
+        item for item in artifacts
+        if item.get("artifact_type") == "application"
+        or str(item.get("file_path") or "") not in linked_assets
+    ]
     artifacts.sort(key=lambda item: (item.get("modified", 0), item["file_path"]), reverse=True)
     return artifacts
 
