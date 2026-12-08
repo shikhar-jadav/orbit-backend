@@ -452,6 +452,25 @@ def test_admin_user_controls_and_account_deletion_cascade(isolated_env):
     assert member_client.get("/auth/session").json()["authenticated"] is False
 
 
+def test_cookie_authenticated_mutations_reject_untrusted_origin(isolated_env):
+    client = TestClient(server.app)
+    _signup_user(client, "csrf-guard@example.com", "CSRF Guard")
+
+    blocked = client.post(
+        "/threads",
+        json={"title": "Cross-site write"},
+        headers={"Origin": "https://attacker.example"},
+    )
+    assert blocked.status_code == 403
+
+    allowed = client.post(
+        "/threads",
+        json={"title": "Trusted frontend write"},
+        headers={"Origin": "https://orbit-frontend.vercel.app"},
+    )
+    assert allowed.status_code == 200
+
+
 def test_email_discover_and_rate_limit(isolated_env, monkeypatch):
     monkeypatch.delenv("SMTP_HOST", raising=False)
     client = TestClient(server.app)
