@@ -9,7 +9,7 @@ import auth
 import server
 import workspace
 from chat_store import PostgresChatStore
-from conftest import EmptyCheckpointer, MemoryObjectStorage
+from conftest import MemoryObjectStorage
 
 
 @pytest.fixture
@@ -17,7 +17,6 @@ def isolated_env(tmp_path, monkeypatch, postgres_database):
     """Provides isolated PostgreSQL, object storage, workspace, and rate-limit state."""
     original_store = server.chat_store
     original_object_storage = server.object_storage
-    original_checkpointer = server.checkpointer
     original_workspace_storage = workspace._workspace_storage
     original_ws_server = server.WORKSPACE_ROOT
     original_ws_mod = workspace.WORKSPACE_ROOT
@@ -33,7 +32,6 @@ def isolated_env(tmp_path, monkeypatch, postgres_database):
     storage = MemoryObjectStorage()
     monkeypatch.setattr(server, "chat_store", store)
     monkeypatch.setattr(server, "object_storage", storage)
-    monkeypatch.setattr(server, "checkpointer", EmptyCheckpointer())
     monkeypatch.setattr(server, "WORKSPACE_ROOT", ws_root)
     monkeypatch.setattr(workspace, "WORKSPACE_ROOT", ws_root)
     workspace.configure_workspace_storage(storage)
@@ -47,7 +45,6 @@ def isolated_env(tmp_path, monkeypatch, postgres_database):
     finally:
         server.chat_store = original_store
         server.object_storage = original_object_storage
-        server.checkpointer = original_checkpointer
         workspace.configure_workspace_storage(original_workspace_storage)
         server.WORKSPACE_ROOT = original_ws_server
         workspace.WORKSPACE_ROOT = original_ws_mod
