@@ -1020,6 +1020,7 @@ async def run_code(
 
     start_time = asyncio.get_running_loop().time()
     proc = None
+    output_reader_tasks: List[asyncio.Task] = []
     try:
         proc = await asyncio.create_subprocess_exec(
             *sandbox_command,
@@ -1053,6 +1054,7 @@ async def run_code(
 
         stdout_task = asyncio.create_task(read_bounded(proc.stdout))
         stderr_task = asyncio.create_task(read_bounded(proc.stderr))
+        output_reader_tasks = [stdout_task, stderr_task]
         wait_task = asyncio.create_task(proc.wait())
         overflow_task = asyncio.create_task(overflow_event.wait())
         timeout_task = asyncio.create_task(
@@ -1144,6 +1146,11 @@ async def run_code(
                 await proc.wait()
             except ProcessLookupError:
                 pass
+        for reader_task in output_reader_tasks:
+            if not reader_task.done():
+                reader_task.cancel()
+        if output_reader_tasks:
+            await asyncio.gather(*output_reader_tasks, return_exceptions=True)
         raise
     except Exception as exc:
         if proc is not None and proc.returncode is None:
@@ -1152,6 +1159,11 @@ async def run_code(
                 await proc.wait()
             except ProcessLookupError:
                 pass
+        for reader_task in output_reader_tasks:
+            if not reader_task.done():
+                reader_task.cancel()
+        if output_reader_tasks:
+            await asyncio.gather(*output_reader_tasks, return_exceptions=True)
         return {
             "status": "error",
             "exit_code": -1,
