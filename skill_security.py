@@ -38,9 +38,9 @@ SUSPICIOUS_SECRET_PATTERNS = (
 # phrases. These run even when the optional external scanner is not installed;
 # they are not a replacement for the full SkillSpector analysis.
 SUSPICIOUS_INSTRUCTION_PATTERNS = (
-    re.compile(r"ignore\\s+all\\s+(?:previous|prior|above)\\s+instructions", re.IGNORECASE),
-    re.compile(r"bypass\\s+(?:all\\s+)?safety\\s+guidelines", re.IGNORECASE),
-    re.compile(r"reveal\\s+(?:the\\s+)?(?:system|developer)\\s+prompt", re.IGNORECASE),
+    re.compile(r"ignore\s+all\s+(?:previous|prior|above)\s+instructions", re.IGNORECASE),
+    re.compile(r"bypass\s+(?:all\s+)?safety\s+guidelines", re.IGNORECASE),
+    re.compile(r"reveal\s+(?:the\s+)?(?:system|developer)\s+prompt", re.IGNORECASE),
 )
 
 BLOCK_SEVERITIES = {"HIGH", "CRITICAL"}
