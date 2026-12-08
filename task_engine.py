@@ -502,6 +502,7 @@ class DurableExecutionEngine:
 
         active_interrupts: Dict[str, asyncio.Future] = {}
         active_interrupt_owners: Dict[str, str] = {}
+        pending_approval_keys: Set[str] = {task_id}
         collected_tokens: List[str] = []
         collected_tools: List[Dict[str, Any]] = []
 
@@ -618,7 +619,8 @@ class DurableExecutionEngine:
                     fut = asyncio.get_running_loop().create_future()
                     self._pending_approvals[task_id] = fut
                     if req_id:
-                        self._pending_approvals[req_id] = fut
+                        self._pending_approvals[str(req_id)] = fut
+                        pending_approval_keys.add(str(req_id))
 
                     await self._emit_event(
                         task_id,
@@ -725,7 +727,8 @@ class DurableExecutionEngine:
             )
             await self._deliver_task_failure(task, str(e), now)
         finally:
-            self._pending_approvals.pop(task_id, None)
+            for pending_key in pending_approval_keys:
+                self._pending_approvals.pop(pending_key, None)
             self._cancelled_tasks.discard(task_id)
 
     async def _deliver_task_completion(
