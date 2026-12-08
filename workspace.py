@@ -967,7 +967,7 @@ async def run_code(
         # agent workspace. Mount them read-only inside the isolated namespace too.
         inputs_dir = ws_dir / "inputs"
         if inputs_dir.is_dir():
-            sandbox_command.extend(["--ro-bind", "/workspace/inputs", "/workspace/inputs"])
+            sandbox_command.extend(["--ro-bind", str(inputs_dir), "/workspace/inputs"])
         sandbox_command.extend([
             "--chdir", "/workspace",
             "--setenv", "HOME", "/tmp",
