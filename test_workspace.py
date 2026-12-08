@@ -316,6 +316,37 @@ async def test_workspace_code_runs_without_host_env_or_application_files(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_workspace_code_execution_output_limit():
+    thread_id = "test-thread-output-limit"
+    write_file(
+        "spam.py",
+        "while True:\\n    print('x' * 8192)\\n",
+        thread_id=thread_id,
+    )
+    res = await run_code("spam.py", timeout_seconds=15, thread_id=thread_id)
+    assert res["status"] == "output_limit", res
+    assert res["truncated"] is True
+    assert len(res["stdout"]) <= 5100
+
+
+@pytest.mark.asyncio
+async def test_workspace_code_execution_cancellation_propagates():
+    thread_id = "test-thread-cancel"
+    write_file(
+        "wait.py",
+        "import time\\ntime.sleep(30)\\n",
+        thread_id=thread_id,
+    )
+    running = asyncio.create_task(
+        run_code("wait.py", timeout_seconds=60, thread_id=thread_id)
+    )
+    await asyncio.sleep(0.25)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+
+@pytest.mark.asyncio
 async def test_workspace_code_execution_timeout():
     thread_id = "test-thread-timeout"
     write_file("hang.py", "import time\ntime.sleep(5)\nprint('Done')\n", thread_id=thread_id)
