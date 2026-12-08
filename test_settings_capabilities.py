@@ -399,6 +399,14 @@ class _MockStreamResponse:
 
 
 def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolated_env, monkeypatch):
+    monkeypatch.setattr(
+        mcp_client.socket,
+        "getaddrinfo",
+        lambda host, port, family=0, type=0, proto=0, flags=0: [
+            (mcp_client.socket.AF_INET, mcp_client.socket.SOCK_STREAM,
+             mcp_client.socket.IPPROTO_TCP, "", ("93.184.216.34", port))
+        ],
+    )
     client_a = TestClient(server.app)
     client_b = TestClient(server.app)
     _signup_user(client_a, "alice@example.com", "Alice")
