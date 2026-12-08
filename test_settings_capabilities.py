@@ -368,6 +368,12 @@ class _MockStreamResponse:
             raw_headers.setdefault("content-type", "application/json")
         self.headers = httpx.Headers(raw_headers)
         self._text = text
+        self.text = text
+        self.content = text.encode("utf-8")
+        self.request = None
+        self.next_request = None
+        self.is_closed = False
+        self.is_stream_consumed = False
         self._lines = lines if lines is not None else text.splitlines()
         self._cursor = 0
 
@@ -378,7 +384,22 @@ class _MockStreamResponse:
         return False
 
     async def aread(self) -> bytes:
-        return self._text.encode("utf-8")
+        self.is_stream_consumed = True
+        return self.content
+
+    async def aiter_bytes(self):
+        self.is_stream_consumed = True
+        yield self.content
+
+    async def aiter_text(self):
+        self.is_stream_consumed = True
+        yield self.text
+
+    def json(self):
+        return json.loads(self.text)
+
+    async def aclose(self):
+        self.is_closed = True
 
     async def aiter_lines(self):
         while self._cursor < len(self._lines):
@@ -458,12 +479,14 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
             return request
 
         async def send(self, request, stream=False, **kwargs):
-            return self.stream(
+            response = self.stream(
                 request.method,
                 str(request.url),
                 headers=request.headers,
                 json=request.extensions.get("orbit_test_json"),
             )
+            response.request = request
+            return response
 
         async def request(self, method, url, **kwargs):
             request = self.build_request(method, url, **kwargs)
