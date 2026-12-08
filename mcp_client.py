@@ -179,6 +179,14 @@ def validate_mcp_url(
         if require_https:
             raise ValueError("MCP server URL must use https://.")
         raise ValueError("Enter a valid http:// or https:// MCP server URL.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Do not embed usernames or passwords in an MCP URL; use secure connector credentials.")
+    if parsed.fragment:
+        raise ValueError("MCP server URL must not include a fragment.")
+    try:
+        parsed.port  # Validate that any explicit port is in the allowed numeric range.
+    except ValueError as exc:
+        raise ValueError("MCP server URL contains an invalid port.") from exc
 
     hostname = parsed.hostname.lower().rstrip(".")
     if hostname in _CLOUD_METADATA_HOSTS:
