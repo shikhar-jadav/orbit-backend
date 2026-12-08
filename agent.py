@@ -1351,7 +1351,7 @@ class ReActAgent:
                                     writer({"type": "token", "data": {"token": token_str}})
 
                             turn_result["gathered"] = gathered_response
-                            return {"response": gathered_response}
+                            return {"gathered": gathered_response}
                         except Exception as error:
                             if _is_rate_limit_error(error) and hasattr(self.provider_manager, "mark_rate_limited"):
                                 self.provider_manager.mark_rate_limited(
