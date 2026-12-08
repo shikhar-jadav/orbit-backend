@@ -290,7 +290,7 @@ async def test_workspace_code_execution():
     write_file("calc.py", "a = 20\nb = 22\nprint(f'RESULT={a+b}')\n", thread_id=thread_id)
 
     res = await run_code("calc.py", thread_id=thread_id)
-    assert res["status"] == "completed", res
+    assert res["status"] == "completed", f"{res}; stderr={res.get('stderr')}"
     assert res["exit_code"] == 0
     assert "RESULT=42" in res["stdout"]
 
@@ -321,7 +321,7 @@ async def test_workspace_code_execution_timeout():
     write_file("hang.py", "import time\ntime.sleep(5)\nprint('Done')\n", thread_id=thread_id)
 
     res = await run_code("hang.py", timeout_seconds=1, thread_id=thread_id)
-    assert res["status"] == "timeout", res
+    assert res["status"] == "timeout", f"{res}; stderr={res.get('stderr')}"
     assert res["exit_code"] == -1
     assert "timed out" in res["error"]
 
@@ -426,7 +426,7 @@ def test_server_workspace_endpoints(tmp_path, monkeypatch, postgres_database):
         run_res = client.post(f"/threads/{tid}/workspace/run", json={"command_or_file": "app.py"})
         assert run_res.status_code == 200
         run_data = run_res.json()
-        assert run_data["status"] == "completed", run_data
+        assert run_data["status"] == "completed", f"{run_data}; stderr={run_data.get('stderr')}"
         assert "SERVER_OUTPUT=200" in run_data["stdout"]
 
         # 6. Create artifact via endpoint
