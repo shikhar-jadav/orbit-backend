@@ -452,9 +452,39 @@ def test_admin_user_controls_and_account_deletion_cascade(isolated_env):
     assert member_client.get("/auth/session").json()["authenticated"] is False
 
 
+def test_client_ip_ignores_untrusted_forwarded_header_by_default(monkeypatch):
+    from starlette.requests import Request
+
+    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    request = Request({
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "https",
+        "path": "/auth/login",
+        "raw_path": b"/auth/login",
+        "query_string": b"",
+        "headers": [(b"x-forwarded-for", b"203.0.113.77")],
+        "client": ("198.51.100.24", 443),
+        "server": ("orbit.test", 443),
+    })
+    assert auth.get_client_ip(request) == "198.51.100.24"
+
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
+    assert auth.get_client_ip(request) == "203.0.113.77"
+
+
 def test_cookie_authenticated_mutations_reject_untrusted_origin(isolated_env):
     client = TestClient(server.app)
-    _signup_user(client, "csrf-guard@example.com", "CSRF Guard")
+    signup = client.post(
+        "/auth/signup",
+        json={
+            "display_name": "CSRF Guard",
+            "email": "csrf-guard@example.com",
+            "password": "StrongPassword123!",
+        },
+    )
+    assert signup.status_code == 200
 
     blocked = client.post(
         "/threads",
