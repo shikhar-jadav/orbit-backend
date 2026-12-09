@@ -94,6 +94,7 @@ def save_upload_to_workspace_inputs(
     thread_id: str,
     filename: str,
     content: bytes,
+    attachment_id: Optional[str] = None,
 ) -> Path:
     """
     Saves an uploaded user file into the thread workspace's read-only 'inputs/' directory.
@@ -107,7 +108,13 @@ def save_upload_to_workspace_inputs(
     safe_name = Path(filename).name
     if not safe_name or safe_name in {".", ".."}:
         safe_name = "upload"
-    target_file = (inputs_dir / safe_name).resolve()
+    # Keep the user's original filename in attachment metadata, but make the
+    # workspace path unique so two uploads named "report.pdf" never overwrite.
+    if attachment_id:
+        target_name = f"{attachment_id[:12]}_{safe_name}"
+    else:
+        target_name = safe_name
+    target_file = (inputs_dir / target_name).resolve()
 
     if target_file.exists():
         try:
