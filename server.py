@@ -431,13 +431,18 @@ def _cleanup_stale_unattached_uploads(older_than_hours: int = 24) -> int:
                     object_storage.delete(storage_name)
                 try:
                     from workspace import get_workspace_dir, sync_workspace_dir
-                    # Unattached uploads belong to the thread workspace unless the
-                    # conversation belongs to a bot; bot workspace lookup requires
-                    # a user context and is handled by explicit deletion instead.
-                    workspace_path = get_workspace_dir(thread_id) / "inputs"
+                    thread = chat_store.get_thread(thread_id)
+                    workspace_id = (
+                        _workspace_id_for_thread(
+                            thread_id, {"user_id": str(thread.get("user_id"))}
+                        )
+                        if thread and thread.get("user_id")
+                        else thread_id
+                    )
+                    workspace_path = get_workspace_dir(workspace_id) / "inputs"
                     for candidate in workspace_path.glob(f"{attachment_id[:12]}_*"):
                         candidate.unlink(missing_ok=True)
-                    sync_workspace_dir(thread_id)
+                    sync_workspace_dir(workspace_id)
                 except Exception:
                     logging.getLogger("orbit.attachments").exception(
                         "Failed to clean workspace copy for stale upload %s", attachment_id
