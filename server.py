@@ -1553,9 +1553,19 @@ async def upload_attachment(
     try:
         from workspace import save_upload_to_workspace_inputs
         workspace_id = _workspace_id_for_thread(thread_id, current_user)
-        save_upload_to_workspace_inputs(workspace_id, filename, bytes(content))
+        save_upload_to_workspace_inputs(
+            workspace_id, filename, bytes(content), attachment_id=attachment_id
+        )
     except Exception as save_err:
-        print(f"[Upload] Warning: failed to save to workspace inputs: {save_err}")
+        # Do not report a successful upload when the workspace copy failed.
+        try:
+            chat_store.delete_attachment(thread_id, attachment_id)
+        finally:
+            _get_object_storage().delete(storage_name)
+        raise HTTPException(
+            status_code=503,
+            detail="The file was uploaded but could not be added to the workspace. Please retry.",
+        ) from save_err
 
     if extracted_text and len(extracted_text) > LARGE_ATTACHMENT_RAG_THRESHOLD_CHARS:
         try:
@@ -1580,6 +1590,39 @@ async def upload_attachment(
             print(f"[Upload] Warning: attachment RAG indexing skipped: {rag_err}")
 
     return attachment
+
+
+@app.delete("/threads/{thread_id}/attachments/{attachment_id}")
+async def delete_attachment_file(
+    thread_id: str,
+    attachment_id: str,
+    current_user: Dict[str, Any] = Depends(require_user),
+):
+    _require_owned_thread(thread_id, current_user)
+    attachment = chat_store.delete_attachment(thread_id, attachment_id)
+    if not attachment:
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    storage_name = attachment.get("storage_name")
+    if storage_name:
+        try:
+            _get_object_storage().delete(storage_name)
+        except Exception as error:
+            # The DB row is already gone; log for operational cleanup.
+            logging.getLogger("orbit.attachments").exception(
+                "Failed to delete attachment object %s", storage_name
+            )
+    try:
+        from workspace import get_workspace_dir
+        workspace_id = _workspace_id_for_thread(thread_id, current_user)
+        workspace_path = get_workspace_dir(workspace_id) / "inputs"
+        # Remove only files with this attachment's generated prefix.
+        for candidate in workspace_path.glob(f"{attachment_id[:12]}_*"):
+            candidate.unlink(missing_ok=True)
+    except Exception:
+        logging.getLogger("orbit.attachments").exception(
+            "Failed to remove attachment %s from workspace", attachment_id
+        )
+    return {"deleted": True, "attachment_id": attachment_id}
 
 
 @app.get("/threads/{thread_id}/attachments/{attachment_id}")
