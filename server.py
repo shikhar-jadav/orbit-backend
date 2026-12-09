@@ -1579,19 +1579,22 @@ async def upload_attachment(
     if existing_bytes + len(content) > MAX_THREAD_ATTACHMENT_BYTES:
         raise HTTPException(status_code=413, detail="Total files in one chat must be 25 MB or less.")
 
+    # Convert the bounded request buffer once; reuse the immutable bytes for
+    # sniffing, extraction, object storage, and workspace persistence.
+    content_bytes = bytes(content)
     suffix = Path(filename).suffix.lower()
     content_type = MEDIA_TYPES_BY_EXTENSION.get(suffix)
     if content_type is None:
         content_type = request.headers.get("content-type", "").split(";", 1)[0].strip()
         if not content_type or len(content_type) > 128:
             content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    detected_image_type = detect_image_type(bytes(content))
+    detected_image_type = detect_image_type(content_bytes)
     if detected_image_type:
         content_type = detected_image_type
     elif content_type in {"image/png", "image/jpeg", "image/gif", "image/webp"}:
         content_type = "application/octet-stream"
     try:
-        extracted_text = extract_attachment_text(filename, content_type, bytes(content))
+        extracted_text = extract_attachment_text(filename, content_type, content_bytes)
     except (ValueError, zipfile.BadZipFile, KeyError, ElementTree.ParseError) as error:
         raise HTTPException(status_code=422, detail=f"Could not read {filename}: {error}") from error
     except Exception as error:
@@ -1604,7 +1607,7 @@ async def upload_attachment(
         suffix = ""
     attachment_id = uuid4().hex
     storage_name = f"uploads/{attachment_id}{suffix}"
-    _get_object_storage().put_bytes(storage_name, bytes(content), content_type)
+    _get_object_storage().put_bytes(storage_name, content_bytes, content_type)
     try:
         attachment = chat_store.add_attachment(
             thread_id,
@@ -1627,7 +1630,7 @@ async def upload_attachment(
         from workspace import save_upload_to_workspace_inputs
         workspace_id = _workspace_id_for_thread(thread_id, current_user)
         save_upload_to_workspace_inputs(
-            workspace_id, filename, bytes(content), attachment_id=attachment_id
+            workspace_id, filename, content_bytes, attachment_id=attachment_id
         )
     except Exception as save_err:
         # Do not report a successful upload when the workspace copy failed.
