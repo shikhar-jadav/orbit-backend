@@ -405,6 +405,63 @@ def _get_object_storage() -> S3ObjectStorage:
     return object_storage
 
 
+def _cleanup_stale_unattached_uploads(older_than_hours: int = 24) -> int:
+    """Remove abandoned uploads and their workspace/vector copies after a TTL."""
+    if chat_store is None:
+        return 0
+    try:
+        stale = chat_store.get_stale_unattached_attachments(older_than_hours)
+    except Exception:
+        logging.getLogger("orbit.attachments").exception(
+            "Could not query stale unattached uploads"
+        )
+        return 0
+
+    removed = 0
+    for attachment in stale:
+        attachment_id = str(attachment.get("attachment_id") or "")
+        thread_id = str(attachment.get("thread_id") or "")
+        try:
+            if attachment_id and thread_id:
+                deleted = chat_store.delete_attachment(thread_id, attachment_id)
+                if not deleted:
+                    continue
+                storage_name = deleted.get("storage_name")
+                if storage_name and object_storage is not None:
+                    object_storage.delete(storage_name)
+                try:
+                    from workspace import get_workspace_dir, sync_workspace_dir
+                    # Unattached uploads belong to the thread workspace unless the
+                    # conversation belongs to a bot; bot workspace lookup requires
+                    # a user context and is handled by explicit deletion instead.
+                    workspace_path = get_workspace_dir(thread_id) / "inputs"
+                    for candidate in workspace_path.glob(f"{attachment_id[:12]}_*"):
+                        candidate.unlink(missing_ok=True)
+                    sync_workspace_dir(thread_id)
+                except Exception:
+                    logging.getLogger("orbit.attachments").exception(
+                        "Failed to clean workspace copy for stale upload %s", attachment_id
+                    )
+                try:
+                    from attachment_rag import delete_attachment_chunks
+                    q_store = getattr(memory_store, "qdrant_vector", None) if memory_store else None
+                    delete_attachment_chunks(
+                        thread_id=thread_id,
+                        attachment_id=attachment_id,
+                        qdrant_store=q_store,
+                    )
+                except Exception:
+                    logging.getLogger("orbit.attachments").exception(
+                        "Failed to clean vector chunks for stale upload %s", attachment_id
+                    )
+                removed += 1
+        except Exception:
+            logging.getLogger("orbit.attachments").exception(
+                "Failed to clean stale upload %s", attachment_id
+            )
+    return removed
+
+
 # Mount static files directory
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -433,6 +490,14 @@ def _initialize_application_state() -> None:
             )
             object_storage = None
         memory_store = create_memory_store(database)
+        try:
+            stale_removed = _cleanup_stale_unattached_uploads(older_than_hours=24)
+            if stale_removed:
+                print(f"[Upload] Cleaned {stale_removed} abandoned attachment(s).", flush=True)
+        except Exception:
+            logging.getLogger("orbit.attachments").exception(
+                "Startup cleanup of abandoned attachments failed"
+            )
         provider_manager = RoundRobinProviderManager()
         try:
             embedding_manager = RoundRobinEmbeddingManager()
