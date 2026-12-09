@@ -59,7 +59,7 @@ def workspace_files(
     replacement: Optional[str] = None,
     content_encoding: Literal["text", "base64"] = "text",
 ) -> str:
-    """List, read, create, update, or copy files in the current workspace.
+    """List, read, create, replace, append, edit, or copy files in the current workspace.
 
     Choose `list` to inspect a directory (use `path`), `read` to read a line range,
     `create`, `replace`, `append`, or `edit` to change a file (use `file_path`),
@@ -121,7 +121,7 @@ def run_workspace_code(command_or_file: str, timeout_seconds: int = 15) -> str:
     Captures stdout, stderr, execution duration, and exit codes.
     Args:
         command_or_file: File name (e.g. 'main.py', 'test_script.py') or inline Python expression/code.
-        timeout_seconds: Maximum time in seconds before execution is killed (default 15).
+        timeout_seconds: Execution timeout in seconds (default 15; clamped to the safe range 1–60).
     """
     import json
     import asyncio
@@ -392,6 +392,7 @@ def manage_routine(
        Provide routine_id (ID or title keyword), or 'all' to delete all routines. Cleans up any associated webhooks.
     6. Pause / Resume / Test (action='pause'|'resume'|'test'):
        Provide routine_id to toggle or trigger a test execution.
+    Required fields: schedule needs name, action_prompt, and timezone-aware run_at; recurring create needs name, action_prompt, and a valid five-field UTC cron_expression; event registration needs action_prompt and source, plus repository for GitHub or channel_name for Slack; pause/resume/delete/test need routine_id (or 'all' for explicit delete-all).
     """
     from datetime import datetime, timezone
     from memory_store import active_user_id_var, active_bot_id_var
@@ -845,12 +846,6 @@ def tavily_search(
 
     return "\n\n".join(parts) if parts else "No results found."
 
-
-# Extended tools including A2UI and Generative UI (5 tools for test compatibility)
-ALL_AGENT_TOOLS = [
-    render_a2ui_canvas,
-    render_generative_ui,
-]
 
 # Complete suite including Workspace Filesystem, Code Execution, Memory, and Proactive Routines
 WORKSPACE_TOOLS = [
