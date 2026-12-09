@@ -1,5 +1,6 @@
 import unittest
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 from typing import Dict, Any
 
@@ -129,6 +130,36 @@ class TestTaskEngine(unittest.IsolatedAsyncioTestCase):
         completed = self.store.get_task(task["id"])
         self.assertEqual(completed["status"], TaskStatus.COMPLETED)
         self.assertEqual(completed["result"]["output"], "Done")
+
+    def test_concurrent_workers_claim_distinct_tasks(self):
+        tasks = [
+            self.store.create_task(
+                user_id="user_concurrent",
+                input_data={"message": f"Task {index}"},
+            )
+            for index in range(8)
+        ]
+
+        # Each worker uses its own pooled database connection. All queued tasks
+        # should be claimed once, even when workers race at the same time.
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            claimed = list(
+                executor.map(
+                    lambda _index: self.store.checkout_next_queued_task(),
+                    range(len(tasks)),
+                )
+            )
+
+        claimed_ids = [task["id"] for task in claimed if task is not None]
+        self.assertEqual(len(claimed_ids), len(tasks))
+        self.assertEqual(len(set(claimed_ids)), len(tasks))
+        self.assertEqual(set(claimed_ids), {task["id"] for task in tasks})
+        self.assertTrue(
+            all(
+                self.store.get_task(task_id)["status"] == TaskStatus.RUNNING
+                for task_id in claimed_ids
+            )
+        )
 
     def test_events_recording(self):
         task = self.store.create_task("user_123", {"message": "Test"})

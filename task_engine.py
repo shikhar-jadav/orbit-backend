@@ -159,36 +159,31 @@ class TaskStore:
             return cur.rowcount > 0
 
     def checkout_next_queued_task(self) -> Optional[Dict[str, Any]]:
-        """Atomically checkout the oldest queued task and mark it running."""
+        """Atomically claim the oldest available queued task across workers."""
         now = _utc_now()
         with self._connection() as conn:
+            # Lock and claim in one statement. SKIP LOCKED lets concurrent workers
+            # take different queued rows instead of racing on the same candidate.
             row = conn.execute(
                 """
-                SELECT id FROM tasks
-                WHERE status = %s
-                ORDER BY created_at ASC
-                LIMIT 1
+                WITH next_task AS (
+                    SELECT id
+                    FROM tasks
+                    WHERE status = %s
+                    ORDER BY created_at ASC, id ASC
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE tasks AS task
+                SET status = %s,
+                    started_at = COALESCE(task.started_at, %s)
+                FROM next_task
+                WHERE task.id = next_task.id
+                RETURNING task.*
                 """,
-                (TaskStatus.QUEUED,),
+                (TaskStatus.QUEUED, TaskStatus.RUNNING, now),
             ).fetchone()
-
-            if not row:
-                return None
-
-            task_id = row["id"]
-            cur = conn.execute(
-                """
-                UPDATE tasks
-                SET status = %s, started_at = coalesce(started_at, %s)
-                WHERE id = %s AND status = %s
-                """,
-                (TaskStatus.RUNNING, now, task_id, TaskStatus.QUEUED),
-            )
-            if cur.rowcount == 0:
-                return None
-
-            updated = conn.execute("SELECT * FROM tasks WHERE id = %s", (task_id,)).fetchone()
-            return self._row_to_task_dict(updated)
+            return self._row_to_task_dict(row) if row else None
 
     def retry_task(self, task_id: str) -> Optional[Dict[str, Any]]:
         """Requeue a retryable terminal task and clear its previous outcome."""
