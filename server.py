@@ -1615,15 +1615,29 @@ async def delete_attachment_file(
                 "Failed to delete attachment object %s", storage_name
             )
     try:
-        from workspace import get_workspace_dir
+        from workspace import get_workspace_dir, sync_workspace_dir
         workspace_id = _workspace_id_for_thread(thread_id, current_user)
         workspace_path = get_workspace_dir(workspace_id) / "inputs"
         # Remove only files with this attachment's generated prefix.
         for candidate in workspace_path.glob(f"{attachment_id[:12]}_*"):
             candidate.unlink(missing_ok=True)
+        sync_workspace_dir(workspace_id)
     except Exception:
         logging.getLogger("orbit.attachments").exception(
             "Failed to remove attachment %s from workspace", attachment_id
+        )
+    try:
+        from attachment_rag import delete_attachment_chunks
+        q_store = getattr(memory_store, "qdrant_vector", None) if memory_store else None
+        await asyncio.to_thread(
+            delete_attachment_chunks,
+            thread_id=thread_id,
+            attachment_id=attachment_id,
+            qdrant_store=q_store,
+        )
+    except Exception:
+        logging.getLogger("orbit.attachments").exception(
+            "Failed to remove attachment %s from semantic index", attachment_id
         )
     return {"deleted": True, "attachment_id": attachment_id}
 
