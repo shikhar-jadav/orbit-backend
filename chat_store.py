@@ -870,6 +870,24 @@ class PostgresChatStore:
             return 0, 0
         return int(row["file_count"] or 0), int(row["total_bytes"] or 0)
 
+    def get_stale_unattached_attachments(
+        self, older_than_hours: int = 24
+    ) -> list[dict[str, Any]]:
+        """List pending uploads abandoned for longer than the configured TTL."""
+        cutoff = datetime.now(timezone.utc).timestamp() - max(1, older_than_hours) * 3600
+        cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(timespec="seconds")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT attachment_id, thread_id, filename, storage_name
+                FROM attachments
+                WHERE message_id IS NULL AND created_at < %s
+                ORDER BY created_at
+                """,
+                (cutoff_iso,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def delete_attachment(self, thread_id: str, attachment_id: str) -> Optional[dict[str, Any]]:
         """Delete one attachment row and return its storage metadata."""
         with self._connection() as connection:
