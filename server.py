@@ -1545,6 +1545,9 @@ async def upload_attachment(
             len(content),
             extracted_text,
         )
+    except ValueError as error:
+        _get_object_storage().delete(storage_name)
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except Exception:
         _get_object_storage().delete(storage_name)
         raise
