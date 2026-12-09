@@ -791,11 +791,27 @@ class PostgresChatStore:
     ) -> dict[str, Any]:
         now = _utc_now()
         with self._connection() as connection:
+            # Serialize quota checks and inserts for this thread. Transaction-scoped
+            # advisory locks prevent simultaneous uploads from exceeding chat limits.
+            connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtext(%s))", (str(thread_id),)
+            )
             thread = connection.execute(
                 "SELECT 1 FROM threads WHERE thread_id = %s", (thread_id,)
             ).fetchone()
             if thread is None:
                 raise KeyError(thread_id)
+            usage = connection.execute(
+                """
+                SELECT COUNT(*) AS file_count, COALESCE(SUM(size_bytes), 0) AS total_bytes
+                FROM attachments WHERE thread_id = %s
+                """,
+                (thread_id,),
+            ).fetchone()
+            if int(usage["file_count"] or 0) >= 10:
+                raise ValueError("You can attach up to 10 files per chat.")
+            if int(usage["total_bytes"] or 0) + int(size_bytes) > 25 * 1024 * 1024:
+                raise ValueError("Total files in one chat must be 25 MB or less.")
             connection.execute(
                 """
                 INSERT INTO attachments (
@@ -853,6 +869,20 @@ class PostgresChatStore:
         if not row:
             return 0, 0
         return int(row["file_count"] or 0), int(row["total_bytes"] or 0)
+
+    def delete_attachment(self, thread_id: str, attachment_id: str) -> Optional[dict[str, Any]]:
+        """Delete one attachment row and return its storage metadata."""
+        with self._connection() as connection:
+            row = connection.execute(
+                """
+                DELETE FROM attachments
+                WHERE thread_id = %s AND attachment_id = %s
+                RETURNING attachment_id, filename, storage_name, message_id
+                """,
+                (thread_id, attachment_id),
+            ).fetchone()
+        invalidate_thread_cache(thread_id)
+        return dict(row) if row else None
 
     def attach_to_message(
         self, thread_id: str, message_id: int, attachment_ids: list[str]
