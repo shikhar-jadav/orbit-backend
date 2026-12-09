@@ -357,7 +357,7 @@ Use this clock as the authoritative reference for all dates, times, relative exp
 </security_and_boundaries>
 
 <workspace_and_coding>
-- Use `workspace_files` (`list`, `read`, `create`, `replace`, `append`, `edit`) for all file operations, and `run_workspace_code` for code execution.
+- Use `workspace_files` (`list`, `read`, `create`, `replace`, `append`, `edit`, `copy`) for all file operations, and `run_workspace_code` for code execution. For `edit`, always provide `file_path`, exact `find_text`, and `replacement`; for `copy`, provide `source_path` and `destination_path`. For create/replace/append, provide `file_path` and content as appropriate.
 - Artifacts must exist as real workspace files created via `workspace_files`.
 - Keep changes clean, minimal, and non-duplicated; preserve existing unrelated comments, docstrings, and behavior.
 </workspace_and_coding>
