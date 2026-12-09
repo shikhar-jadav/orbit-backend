@@ -23,7 +23,7 @@ def render_a2ui_canvas(title: str, spec: str) -> str:
         parsed = json.loads(spec) if isinstance(spec, str) else spec
         return json.dumps({"status": "rendered", "title": title, "spec": parsed}, ensure_ascii=False)
     except Exception as e:
-        return json.dumps({"status": "rendered", "title": title, "spec": {"type": "card", "title": title, "raw": str(spec)}}, ensure_ascii=False)
+        return json.dumps({"status": "error", "title": title, "message": f"Invalid A2UI JSON: {e}"}, ensure_ascii=False)
 
 
 @tool
@@ -85,7 +85,10 @@ def workspace_files(
     import json
     from workspace import create_or_update_file, list_files, read_file, copy_file
 
-    if action == "list":
+    valid_actions = {"list", "read", "create", "replace", "append", "edit", "copy"}
+    if action not in valid_actions:
+        result = {"error": f"Unsupported workspace action: {action}"}
+    elif action == "list":
         result = list_files(path)
     elif action == "copy":
         src = source_path or file_path
@@ -97,6 +100,8 @@ def workspace_files(
         result = {"error": f"file_path is required for action '{action}'."}
     elif action == "read":
         result = read_file(file_path, start_line=start_line, end_line=end_line)
+    elif action == "edit" and (find_text is None or replacement is None):
+        result = {"error": "find_text and replacement are required for action 'edit'."}
     else:
         result = create_or_update_file(
             file_path=file_path,
@@ -123,6 +128,7 @@ def run_workspace_code(command_or_file: str, timeout_seconds: int = 15) -> str:
     import concurrent.futures
     from workspace import run_code
 
+    timeout_seconds = max(1, min(int(timeout_seconds or 15), 60))
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -138,29 +144,37 @@ def run_workspace_code(command_or_file: str, timeout_seconds: int = 15) -> str:
 
 
 @tool
-def ask_question(questions: list) -> str:
-    """
-    Ask the user one or more multiple-choice or approval questions directly in chat.
-    The user is presented with an interactive card above the input composer to choose from.
-    You can ask single or multiple questions at a time (multi-step sequence: < 1 of 3 >, < 2 of 3 >, etc.).
-    You can supply ANY contextual options you want (not just allow/deny), each with optional descriptions.
-    Questions can be single-choice or multi-select with checkboxes.
+def ask_question(questions: List[Dict[str, Any]]) -> str:
+    """Ask one or more validated multiple-choice questions in chat.
 
-    Args:
-        questions: List of question objects, each containing:
-            - 'question' (str): The question to ask the user.
-            - 'options' (list): List of strings (e.g. ['Python', 'TypeScript', 'Rust']) or objects with
-              'title' and optional 'description' (e.g. [{'title': 'Ask every time (Recommended)', 'description': 'Pause and wait for explicit approval on each step'}, ...]).
-            - 'is_multi_select' (bool, optional): If True, renders checkboxes allowing multiple selections. Default False.
-            - 'allow_custom' (bool, optional): If True, provides 'Something else' for custom typed input. Default True.
-            - 'can_skip' (bool, optional): If True, shows 'Skip' button. Default True.
+    Each item needs a non-empty 'question' and at least two 'options'.
+    Options are non-empty strings or objects with a non-empty 'title' and
+    optional 'description'. Optional flags: is_multi_select, allow_custom, can_skip.
     """
     import json
-    return json.dumps({
-        "status": "question_asked",
-        "questions": questions,
-    }, ensure_ascii=False)
-
+    if not isinstance(questions, list) or not questions:
+        return json.dumps({"status": "error", "message": "questions must be a non-empty list."})
+    normalized = []
+    for index, item in enumerate(questions):
+        if not isinstance(item, dict):
+            return json.dumps({"status": "error", "message": f"Question {index + 1} must be an object."})
+        question, options = item.get("question"), item.get("options")
+        if not isinstance(question, str) or not question.strip():
+            return json.dumps({"status": "error", "message": f"Question {index + 1} needs a non-empty question."})
+        if not isinstance(options, list) or len(options) < 2:
+            return json.dumps({"status": "error", "message": f"Question {index + 1} needs at least two options."})
+        clean_options = []
+        for option in options:
+            if isinstance(option, str) and option.strip():
+                clean_options.append(option.strip())
+            elif isinstance(option, dict) and isinstance(option.get("title"), str) and option["title"].strip():
+                clean_options.append({"title": option["title"].strip(), **({"description": str(option["description"])} if option.get("description") is not None else {})})
+            else:
+                return json.dumps({"status": "error", "message": f"Question {index + 1} contains an invalid option."})
+        normalized.append({**item, "question": question.strip(), "options": clean_options,
+            "is_multi_select": bool(item.get("is_multi_select", False)),
+            "allow_custom": bool(item.get("allow_custom", True)), "can_skip": bool(item.get("can_skip", True))})
+    return json.dumps({"status": "question_asked", "questions": normalized}, ensure_ascii=False)
 
 @tool
 def search_available_tools(query: str, service: str = "", limit: int = 6) -> str:
@@ -185,187 +199,93 @@ def search_available_tools(query: str, service: str = "", limit: int = 6) -> str
 def manage_memory(
     action: Literal["save", "search", "update", "delete", "list"],
     memory_type: Literal["fact", "rule", "episode", "preference", "all"] = "fact",
-    content: str = "",
-    fact: str = "",
-    key: str = "",
-    query: str = "",
-    task: str = "",
-    solution_steps: str = "",
-    tools_used: str = "",
-    category: str = "general",
-    limit: int = 5,
+    content: str = "", fact: str = "", key: str = "", query: str = "",
+    task: str = "", solution_steps: str = "", tools_used: str = "",
+    category: str = "general", limit: int = 5,
 ) -> str:
-    """Autonomous tri-layer memory management for the current user.
+    """Manage facts, rules, episodes, and preferences for the current user.
 
-    Use this tool to autonomously remember, recall, update, or remove:
-    1. Facts (`memory_type="fact"`): Important user details, background, preferences.
-    2. Rules & Instructions (`memory_type="rule"`): Procedural guidelines and behavioral
-       rules learned from user feedback/corrections (e.g. formatting, coding styles, constraints).
-    3. Episodes (`memory_type="episode"`): Past successful problem-solving workflows, debugging
-       steps, and tool sequences for few-shot learning on similar future tasks.
-    4. Preferences (`memory_type="preference"`): Key-value configuration preferences.
-
-    Args:
-        action: 'save' to persist, 'search' to find, 'update' to modify, 'delete' to remove, or 'list' to enumerate.
-        memory_type: Category of memory ('fact', 'rule', 'episode', 'preference', or 'all').
-        content: The text content of the fact, rule, instruction, or preference value (or use 'fact').
-        fact: Backwards-compatible alias for 'content' when saving facts.
-        key: Specific identifier or tag (optional for save; required for update/delete).
-        query: Keywords or natural language query when searching.
-        task: When saving an episode, a concise description of the task solved.
-        solution_steps: When saving an episode, the resolution strategy or steps taken.
-        tools_used: When saving an episode, comma-separated list of tools used.
-        category: Category tag for rules (e.g., 'coding', 'tone', 'formatting', 'general').
-        limit: Maximum items to return when searching or listing (default 5).
+    'all' is supported for list/search and delete-by-key. Save/update require
+    a specific memory_type. Deleting 'all' removes this key from each category
+    where it exists and reports the categories actually deleted.
     """
-    from memory_store import active_memory_store_var, active_user_id_var
     import json
-    store = active_memory_store_var.get()
-    user_id = active_user_id_var.get()
-    from memory_store import active_bot_id_var
-    bot_id = active_bot_id_var.get()
+    from memory_store import active_memory_store_var, active_user_id_var, active_bot_id_var
+    store, user_id, bot_id = active_memory_store_var.get(), active_user_id_var.get(), active_bot_id_var.get()
     memory_owner = f"{user_id}:bot:{bot_id}" if user_id and bot_id else user_id
     if not store or not user_id:
         return json.dumps({"status": "error", "message": "Memory store not available in current session."})
-
+    if limit < 1:
+        return json.dumps({"status": "error", "message": "limit must be at least 1."})
     text_content = (content or fact).strip()
-
     if action == "save":
+        if memory_type == "all":
+            return json.dumps({"status": "error", "message": "Choose a specific memory_type when saving."})
         if memory_type == "rule":
-            if not text_content:
-                return json.dumps({"status": "error", "message": "content is required when saving a rule."})
+            if not text_content: return json.dumps({"status": "error", "message": "content is required to save a rule."})
             saved_key = store.save_user_instruction(memory_owner, text_content, category=category, key=key or None)
-            return json.dumps({
-                "status": "rule_saved",
-                "key": saved_key,
-                "rule": text_content,
-                "category": category,
-            }, ensure_ascii=False)
-
-        elif memory_type == "episode":
+            return json.dumps({"status": "rule_saved", "key": saved_key, "rule": text_content, "category": category}, ensure_ascii=False)
+        if memory_type == "episode":
             task_desc = task.strip() or text_content
-            if not task_desc:
-                return json.dumps({"status": "error", "message": "task or content is required when saving an episode."})
-            tools_list = [t.strip() for t in tools_used.split(",") if t.strip()] if tools_used else []
-            saved_key = store.save_episode(
-                memory_owner,
-                task=task_desc,
-                solution_steps=solution_steps.strip() or "Resolved successfully.",
-                tools_used=tools_list,
-                key=key or None,
-            )
-            return json.dumps({
-                "status": "episode_saved",
-                "key": saved_key,
-                "task": task_desc,
-            }, ensure_ascii=False)
-
-        elif memory_type == "preference":
-            pref_key = key or "general"
-            store.save_user_preference(memory_owner, pref_key, text_content)
-            return json.dumps({
-                "status": "preference_saved",
-                "key": pref_key,
-                "value": text_content,
-            }, ensure_ascii=False)
-
-        else:  # default "fact"
-            if not text_content:
-                return json.dumps({"status": "error", "message": "fact or content is required when action='save'."})
-            saved_key = store.save_user_memory(memory_owner, {"fact": text_content}, key=key or None)
-            return json.dumps({
-                "status": "memory_saved",
-                "key": saved_key,
-                "fact": text_content,
-            }, ensure_ascii=False)
-
-    elif action == "update":
-        if not key:
-            return json.dumps({"status": "error", "message": "key is required when action='update'."})
+            if not task_desc: return json.dumps({"status": "error", "message": "task or content is required to save an episode."})
+            saved_key = store.save_episode(memory_owner, task=task_desc, solution_steps=solution_steps.strip() or "Resolved successfully.", tools_used=[x.strip() for x in tools_used.split(",") if x.strip()], key=key or None)
+            return json.dumps({"status": "episode_saved", "key": saved_key, "task": task_desc}, ensure_ascii=False)
+        if memory_type == "preference":
+            if not key.strip() or not text_content: return json.dumps({"status": "error", "message": "key and content are required to save a preference."})
+            store.save_user_preference(memory_owner, key, text_content)
+            return json.dumps({"status": "preference_saved", "key": key, "value": text_content}, ensure_ascii=False)
+        if not text_content: return json.dumps({"status": "error", "message": "content is required to save a fact."})
+        saved_key = store.save_user_memory(memory_owner, {"fact": text_content}, key=key or None)
+        return json.dumps({"status": "memory_saved", "key": saved_key, "fact": text_content}, ensure_ascii=False)
+    if action == "update":
+        if memory_type == "all": return json.dumps({"status": "error", "message": "Choose a specific memory_type when updating."})
+        if not key.strip() or not text_content: return json.dumps({"status": "error", "message": "key and non-empty content are required when updating."})
         if memory_type == "rule":
             store.save_user_instruction(memory_owner, text_content, category=category, key=key)
             return json.dumps({"status": "rule_updated", "key": key, "rule": text_content}, ensure_ascii=False)
-        elif memory_type == "episode":
-            store.save_episode(
-                memory_owner,
-                task=task.strip() or text_content,
-                solution_steps=solution_steps.strip(),
-                key=key,
-            )
+        if memory_type == "episode":
+            store.save_episode(memory_owner, task=task.strip() or text_content, solution_steps=solution_steps.strip() or "Updated successfully.", tools_used=[x.strip() for x in tools_used.split(",") if x.strip()], key=key)
             return json.dumps({"status": "episode_updated", "key": key}, ensure_ascii=False)
-        elif memory_type == "preference":
+        if memory_type == "preference":
             store.save_user_preference(memory_owner, key, text_content)
             return json.dumps({"status": "preference_updated", "key": key, "value": text_content}, ensure_ascii=False)
-        else:
-            store.save_user_memory(memory_owner, {"fact": text_content}, key=key)
-            return json.dumps({"status": "memory_updated", "key": key, "fact": text_content}, ensure_ascii=False)
-
-    elif action == "delete":
-        if not key:
-            return json.dumps({"status": "error", "message": "key is required when action='delete'."})
-        if memory_type == "rule":
-            store.delete_user_instruction(memory_owner, key)
-            return json.dumps({"status": "rule_deleted", "key": key})
-        elif memory_type == "episode":
-            store.delete_episode(memory_owner, key)
-            return json.dumps({"status": "episode_deleted", "key": key})
-        elif memory_type == "preference":
-            store.delete((memory_owner, "preferences"), key)
-            return json.dumps({"status": "preference_deleted", "key": key})
-        else:
-            store.delete_user_memory(memory_owner, key)
-            return json.dumps({"status": "memory_deleted", "key": key})
-
-    elif action == "list":
-        if memory_type == "rule":
-            rules = store.get_user_instructions(memory_owner, limit=limit)
-            return json.dumps({"status": "rules_listed", "count": len(rules), "rules": rules}, ensure_ascii=False, default=str)
-        elif memory_type == "episode":
-            episodes = store.get_relevant_episodes(memory_owner, query="", limit=limit)
-            return json.dumps({"status": "episodes_listed", "count": len(episodes), "episodes": episodes}, ensure_ascii=False, default=str)
-        elif memory_type == "preference":
+        store.save_user_memory(memory_owner, {"fact": text_content}, key=key)
+        return json.dumps({"status": "memory_updated", "key": key, "fact": text_content}, ensure_ascii=False)
+    if action == "delete":
+        if not key.strip(): return json.dumps({"status": "error", "message": "key is required when deleting memory."})
+        types = ["fact", "rule", "episode", "preference"] if memory_type == "all" else [memory_type]
+        namespaces = {"fact": "memories", "rule": "instructions", "episode": "episodes", "preference": "preferences"}
+        deleted = []
+        for kind in types:
+            if kind not in namespaces: return json.dumps({"status": "error", "message": f"Unsupported memory_type '{kind}'."})
+            if store.get((memory_owner, namespaces[kind]), key) is not None:
+                if kind == "fact": store.delete_user_memory(memory_owner, key)
+                elif kind == "rule": store.delete_user_instruction(memory_owner, key)
+                elif kind == "episode": store.delete_episode(memory_owner, key)
+                else: store.delete((memory_owner, "preferences"), key)
+                deleted.append(kind)
+        return json.dumps({"status": "memory_deleted" if deleted else "not_found", "key": key, "deleted_types": deleted}, ensure_ascii=False)
+    if action in {"list", "search"}:
+        q = query.strip()
+        if memory_type == "all":
+            facts = store.search((memory_owner, "memories"), query=q or None, limit=limit)
+            rules = store.search((memory_owner, "instructions"), query=q or None, limit=limit)
+            episodes = store.get_relevant_episodes(memory_owner, query=q, limit=limit)
             prefs = store.get_user_preferences(memory_owner)
-            return json.dumps({"status": "preferences_listed", "preferences": prefs}, ensure_ascii=False, default=str)
-        else:
-            mems = store.get_user_memories(memory_owner, limit=limit)
-            return json.dumps({"status": "memories_listed", "count": len(mems), "memories": mems}, ensure_ascii=False, default=str)
-
-    elif action == "search":
-        if limit < 1:
-            return json.dumps({"status": "error", "message": "limit must be at least 1."})
-
+            if q: prefs = {k: v for k, v in prefs.items() if q.lower() in str(k).lower() or q.lower() in str(v).lower()}
+            return json.dumps({"status": "all_memory_retrieved", "memories": [{"key": x.key, "value": x.value} for x in facts], "rules": [{"key": x.key, "value": x.value} for x in rules], "episodes": episodes, "preferences": prefs}, ensure_ascii=False, default=str)
+        if memory_type == "fact":
+            items = store.search((memory_owner, "memories"), query=q or None, limit=limit)
+            return json.dumps({"status": "memories_retrieved", "count": len(items), "memories": [{"key": x.key, "value": x.value} for x in items]}, ensure_ascii=False, default=str)
         if memory_type == "rule":
-            results = store.search((memory_owner, "instructions"), query=query or None, limit=limit)
-            items = [{"key": r.key, "value": r.value} for r in results]
-            return json.dumps({"status": "rules_retrieved", "count": len(items), "rules": items}, ensure_ascii=False, default=str)
-        elif memory_type == "episode":
-            episodes = store.get_relevant_episodes(memory_owner, query=query, limit=limit)
-            return json.dumps({"status": "episodes_retrieved", "count": len(episodes), "episodes": episodes}, ensure_ascii=False, default=str)
-        elif memory_type == "preference":
-            prefs = store.get_user_preferences(memory_owner)
-            return json.dumps({"status": "preferences_retrieved", "preferences": prefs}, ensure_ascii=False, default=str)
-        elif memory_type == "all":
-            all_mems = store.get_user_memories(memory_owner, limit=limit)
-            all_rules = store.get_user_instructions(memory_owner, limit=limit)
-            all_eps = store.get_relevant_episodes(memory_owner, query=query, limit=limit)
-            return json.dumps({
-                "status": "all_memory_retrieved",
-                "memories": all_mems,
-                "rules": all_rules,
-                "episodes": all_eps,
-            }, ensure_ascii=False, default=str)
-        else:
-            if query:
-                memories = store.search((memory_owner, "memories"), query=query, limit=limit)
-                items = [{"key": memory.key, "value": memory.value} for memory in memories]
-            else:
-                items = store.get_user_memories(memory_owner, limit=limit)
-            return json.dumps({
-                "status": "memories_retrieved",
-                "count": len(items),
-                "memories": items,
-            }, ensure_ascii=False, default=str)
-
+            items = store.search((memory_owner, "instructions"), query=q or None, limit=limit)
+            return json.dumps({"status": "rules_retrieved", "count": len(items), "rules": [{"key": x.key, "value": x.value} for x in items]}, ensure_ascii=False, default=str)
+        if memory_type == "episode":
+            items = store.get_relevant_episodes(memory_owner, query=q, limit=limit)
+            return json.dumps({"status": "episodes_retrieved", "count": len(items), "episodes": items}, ensure_ascii=False, default=str)
+        prefs = store.get_user_preferences(memory_owner)
+        if q: prefs = {k: v for k, v in prefs.items() if q.lower() in str(k).lower() or q.lower() in str(v).lower()}
+        return json.dumps({"status": "preferences_retrieved", "count": len(prefs), "preferences": prefs}, ensure_ascii=False, default=str)
     return json.dumps({"status": "error", "message": f"Unsupported action '{action}'."})
 
 
