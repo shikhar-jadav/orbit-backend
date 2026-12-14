@@ -31,7 +31,8 @@ class BotStore:
                 (bot_id, user_id, name.strip(), instructions.strip(),
                  description.strip(), personality.strip(), json.dumps(capabilities or {}), now, now),
             ).fetchone()
-        with self.database.connection() as connection:
+            if row is None:
+                raise RuntimeError("Bot creation did not return the inserted profile.")
             connection.execute(
                 """INSERT INTO user_bot_settings (user_id, primary_bot_id)
                    VALUES (%s, %s) ON CONFLICT (user_id) DO NOTHING""",
@@ -83,12 +84,109 @@ class BotStore:
             ).fetchone()
         return self._profile(row)
 
-    def delete_bot(self, user_id: str, bot_id: str) -> bool:
+    def get_bot_cleanup_thread_ids(self, user_id: str, bot_id: str) -> list[str]:
+        """Return Bot DMs and groups that become invalid when this Bot is removed."""
         with self.database.connection() as connection:
-            result = connection.execute(
-                "DELETE FROM bots WHERE user_id = %s AND id = %s", (user_id, bot_id)
+            rows = connection.execute(
+                """SELECT thread_id FROM bot_threads
+                   WHERE user_id = %s AND bot_id = %s
+                   UNION
+                   SELECT member.thread_id
+                   FROM bot_group_members member
+                   WHERE member.user_id = %s AND member.bot_id = %s
+                     AND (
+                         SELECT COUNT(*) FROM bot_group_members remaining
+                         WHERE remaining.user_id = member.user_id
+                           AND remaining.thread_id = member.thread_id
+                           AND remaining.bot_id <> %s
+                     ) < 2""",
+                (user_id, bot_id, user_id, bot_id, bot_id),
+            ).fetchall()
+        return [str(row["thread_id"]) for row in rows]
+
+    def delete_bot(self, user_id: str, bot_id: str) -> bool:
+        """Delete a Bot, its DMs, and invalid groups; repair coordinators atomically."""
+        with self.database.connection() as connection:
+            bot = connection.execute(
+                "SELECT id FROM bots WHERE user_id = %s AND id = %s FOR UPDATE",
+                (user_id, bot_id),
+            ).fetchone()
+            if not bot:
+                return False
+
+            dm_rows = connection.execute(
+                "SELECT thread_id FROM bot_threads WHERE user_id = %s AND bot_id = %s",
+                (user_id, bot_id),
+            ).fetchall()
+            dm_thread_ids = [str(row["thread_id"]) for row in dm_rows]
+
+            # Deleting the Bot cascades its group-member rows. Preserve valid
+            # groups, but choose a remaining participant if it was coordinator.
+            connection.execute(
+                "DELETE FROM bots WHERE user_id = %s AND id = %s",
+                (user_id, bot_id),
             )
-        return result.rowcount > 0
+
+            invalid_groups = connection.execute(
+                """SELECT bg.thread_id
+                   FROM bot_groups bg
+                   LEFT JOIN bot_group_members member
+                     ON member.thread_id = bg.thread_id AND member.user_id = bg.user_id
+                   WHERE bg.user_id = %s
+                   GROUP BY bg.thread_id
+                   HAVING COUNT(member.bot_id) < 2""",
+                (user_id,),
+            ).fetchall()
+            invalid_group_ids = [str(row["thread_id"]) for row in invalid_groups]
+
+            if invalid_group_ids:
+                connection.execute(
+                    "DELETE FROM threads WHERE user_id = %s AND thread_id = ANY(%s)",
+                    (user_id, invalid_group_ids),
+                )
+            if dm_thread_ids:
+                connection.execute(
+                    "DELETE FROM threads WHERE user_id = %s AND thread_id = ANY(%s)",
+                    (user_id, dm_thread_ids),
+                )
+
+            connection.execute(
+                """UPDATE bot_groups bg
+                   SET coordinator_bot_id = (
+                       SELECT member.bot_id FROM bot_group_members member
+                       WHERE member.user_id = bg.user_id
+                         AND member.thread_id = bg.thread_id
+                       ORDER BY member.position ASC, member.bot_id ASC
+                       LIMIT 1
+                   ),
+                   updated_at = NOW()
+                   WHERE bg.user_id = %s
+                     AND (bg.coordinator_bot_id IS NULL OR NOT EXISTS (
+                         SELECT 1 FROM bot_group_members member
+                         WHERE member.user_id = bg.user_id
+                           AND member.thread_id = bg.thread_id
+                           AND member.bot_id = bg.coordinator_bot_id
+                     ))""",
+                (user_id,),
+            )
+
+            connection.execute(
+                """UPDATE user_bot_settings
+                   SET primary_bot_id = (
+                       SELECT id FROM bots WHERE user_id = %s
+                       ORDER BY created_at ASC, id ASC LIMIT 1
+                   ),
+                   updated_at = NOW()
+                   WHERE user_id = %s AND primary_bot_id IS NULL""",
+                (user_id, user_id),
+            )
+            connection.execute(
+                """DELETE FROM user_bot_settings
+                   WHERE user_id = %s AND primary_bot_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM bots WHERE user_id = %s)""",
+                (user_id, user_id),
+            )
+        return True
 
     @staticmethod
     def _thread_summary(connection: Any, user_id: str, bot_id: str, thread_id: str) -> Optional[dict[str, Any]]:
