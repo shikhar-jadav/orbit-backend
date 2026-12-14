@@ -214,7 +214,8 @@ def resolve_oauth_client_credentials(
     adv = connector_advanced or {}
     cid = (adv.get("oauth_client_id") or "").strip() or None
     csec = (adv.get("oauth_client_secret") or "").strip() or None
-    if cid:
+    spec = get_provider_oauth_spec(provider_key)
+    if cid and (not spec or not spec.requires_static_app or csec):
         return {
             "source": "connector",
             "client_id": cid,
@@ -225,7 +226,7 @@ def resolve_oauth_client_credentials(
         }
 
     env_cid, env_csec = get_env_oauth_credentials(provider_key)
-    if env_cid:
+    if env_cid and (not spec or not spec.requires_static_app or env_csec):
         return {
             "source": "orbit_env",
             "client_id": env_cid,
@@ -235,7 +236,6 @@ def resolve_oauth_client_credentials(
             "setup_instructions": None,
         }
 
-    spec = get_provider_oauth_spec(provider_key)
     has_reg_endpoint = bool((oauth_meta or {}).get("registration_endpoint"))
     if has_reg_endpoint and (not spec or spec.supports_dynamic_registration):
         return {
