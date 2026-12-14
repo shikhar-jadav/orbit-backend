@@ -368,7 +368,7 @@ class MemoryStoreManager:
                 if namespace:
                     self._agent_context_cache.pop(namespace[0], None)
 
-        vector = self._qdrant_vector
+        vector = self.qdrant_vector
         if vector and getattr(vector, "is_ready", False):
             for namespace, key in items:
                 try:
