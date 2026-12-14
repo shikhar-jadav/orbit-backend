@@ -91,7 +91,8 @@ class QStashClient:
                 )
                 for key in keys
             )
-        except (ValueError, TypeError, KeyError, UnicodeDecodeError, json.JSONDecodeError):
+        except Exception:
+            # Verification must fail closed for malformed JWT/base64 input.
             return False
 
     @property
