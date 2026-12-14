@@ -136,6 +136,7 @@ from workspace import (
     subscribe_workspace_changes,
     unsubscribe_workspace_changes,
     configure_workspace_storage,
+    delete_workspace,
 )
 from object_storage import S3ObjectStorage
 
@@ -981,22 +982,74 @@ def update_bot_endpoint(bot_id: str, request: BotUpdateRequest, current_user: Di
 
 
 @app.delete("/api/bots/{bot_id}")
-def delete_bot_endpoint(bot_id: str, current_user: Dict[str, Any] = Depends(require_user)):
+async def delete_bot_endpoint(bot_id: str, current_user: Dict[str, Any] = Depends(require_user)):
     if bot_store is None:
         raise HTTPException(status_code=503, detail="Bot storage is not ready.")
     user_id = str(current_user["user_id"])
-    if not bot_store.get_bot(user_id, bot_id):
+    bot = bot_store.get_bot(user_id, bot_id)
+    if not bot:
         raise HTTPException(status_code=404, detail="Bot not found.")
-    # Remove bot-owned routines and provider subscriptions before deleting the
-    # profile, so no scheduler entry is left pointing at a missing bot.
+
+    cleanup_thread_ids = bot_store.get_bot_cleanup_thread_ids(user_id, bot_id)
+    workspace_id = f"bot_{bot_id}"
+
+    # Remove provider-side webhooks before deleting their database records. If a
+    # provider cannot be reached, retain the Bot so the user can retry cleanup.
     if proactive_store is not None:
         owned_routines = proactive_store.list_routines(
             user_id=user_id, bot_id=bot_id, bot_scope=True
         )
         for routine in owned_routines:
+            routine_id = str(routine["id"])
+            hooks = provider_integration_store.list_github_hooks_for_routine(routine_id)
+            for hook in hooks:
+                account = provider_integration_store.get_account(hook["user_id"], "github")
+                if not account:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Reconnect GitHub before deleting this Bot because one of its routines owns a repository webhook.",
+                    )
+                try:
+                    if hook.get("hook_id"):
+                        await delete_github_webhook(
+                            access_token=account["access_token"],
+                            repository=hook["repository"],
+                            hook_id=int(hook["hook_id"]),
+                        )
+                except Exception as exc:
+                    raise HTTPException(
+                        status_code=502,
+                        detail="Could not remove a GitHub webhook owned by this Bot. The Bot was not deleted.",
+                    ) from exc
+                provider_integration_store.delete_github_hook_record(hook["id"])
+
+    # Database deletion removes DMs, invalid groups, memberships, and Bot-owned
+    # routines are removed only after their provider webhooks have been cleaned.
+    if proactive_store is not None:
+        for routine in owned_routines:
             proactive_store.delete_routine(str(routine["id"]))
+
     if not bot_store.delete_bot(user_id, bot_id):
         raise HTTPException(status_code=404, detail="Bot not found.")
+
+    # External object storage and vector stores cannot share a SQL transaction;
+    # cleanup is idempotent and best-effort after the authoritative DB deletion.
+    if memory_store is not None:
+        try:
+            memory_store.delete_namespace_prefix((f"{user_id}:bot:{bot_id}",))
+        except Exception:
+            logging.getLogger("orbit.bots").exception(
+                "Bot %s was deleted but its memory cleanup needs retry.", bot_id
+            )
+    try:
+        delete_workspace(workspace_id)
+        for thread_id in cleanup_thread_ids:
+            if thread_id != workspace_id:
+                delete_workspace(thread_id)
+    except Exception:
+        logging.getLogger("orbit.bots").exception(
+            "Bot %s was deleted but workspace cleanup needs retry.", bot_id
+        )
     return {"deleted": True, "bot_id": bot_id}
 
 
