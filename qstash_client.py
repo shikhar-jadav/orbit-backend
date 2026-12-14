@@ -6,9 +6,12 @@ from __future__ import annotations
 
 import hmac
 import hashlib
+import base64
 import json
 import logging
 import os
+import time
+from urllib.parse import urlsplit
 import urllib.request
 import urllib.error
 from typing import Any, Dict, List, Optional
@@ -24,10 +27,73 @@ class QStashClient:
         base_url: Optional[str] = None,
         token: Optional[str] = None,
         signing_key: Optional[str] = None,
+        next_signing_key: Optional[str] = None,
     ):
         self.base_url = (base_url or os.getenv("QSTASH_URL", "https://qstash-us-east-1.upstash.io/v2")).rstrip("/")
         self.token = token or os.getenv("QSTASH_TOKEN", "")
         self.signing_key = signing_key or os.getenv("QSTASH_CURRENT_SIGNING_KEY", "")
+        self.next_signing_key = next_signing_key or os.getenv("QSTASH_NEXT_SIGNING_KEY", "")
+
+    def verify_signature(self, body: bytes, signature: str, *, expected_path: str) -> bool:
+        """Verify an Upstash QStash JWT and bind it to this endpoint and raw body.
+
+        QStash signs the JWT with HS256. Both current and next keys are accepted
+        during key rotation. Missing keys fail closed.
+        """
+        keys = [key for key in (self.signing_key, self.next_signing_key) if key]
+        if not keys or not signature or not isinstance(body, (bytes, bytearray)):
+            return False
+
+        try:
+            parts = signature.split(".")
+            if len(parts) != 3:
+                return False
+            header_segment, payload_segment, signature_segment = parts
+
+            def decode_segment(value: str) -> bytes:
+                return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+            header = json.loads(decode_segment(header_segment))
+            claims = json.loads(decode_segment(payload_segment))
+            if not isinstance(header, dict) or header.get("alg") != "HS256":
+                return False
+            if not isinstance(claims, dict) or claims.get("iss") != "Upstash":
+                return False
+
+            now = time.time()
+            exp = claims.get("exp")
+            nbf = claims.get("nbf")
+            if not isinstance(exp, (int, float)) or now >= exp:
+                return False
+            if nbf is not None and (not isinstance(nbf, (int, float)) or now < nbf):
+                return False
+
+            subject = claims.get("sub")
+            if not isinstance(subject, str):
+                return False
+            if urlsplit(subject).path.rstrip("/") != str(expected_path).rstrip("/"):
+                return False
+
+            expected_body_hash = base64.urlsafe_b64encode(
+                hashlib.sha256(bytes(body)).digest()
+            ).decode("ascii")
+            if not isinstance(claims.get("body"), str) or not hmac.compare_digest(
+                claims["body"], expected_body_hash
+            ):
+                return False
+
+            signing_input = f"{header_segment}.{payload_segment}".encode("ascii")
+            supplied_signature = decode_segment(signature_segment)
+            return any(
+                hmac.compare_digest(
+                    hmac.new(key.encode("utf-8"), signing_input, hashlib.sha256).digest(),
+                    supplied_signature,
+                )
+                for key in keys
+            )
+        except Exception:
+            # Verification must fail closed for malformed JWT/base64 input.
+            return False
 
     @property
     def is_configured(self) -> bool:

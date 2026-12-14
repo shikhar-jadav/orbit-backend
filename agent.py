@@ -35,6 +35,44 @@ from bot_runtime import (
     load_bot_workspace_context,
 )
 
+def _resolve_connector_tool_permission(
+    *,
+    account_permission: Optional[str],
+    bot_override: Optional[str],
+    is_read_only: bool,
+    tool_name: str,
+    approved_in_session: bool = False,
+    declined_in_session: bool = False,
+) -> str:
+    """Resolve connector access without allowing Bot policy to widen account access."""
+    account = str(account_permission or "").strip().lower()
+    override = str(bot_override or "").strip().lower()
+    if account not in {"allow", "approval", "block"}:
+        account = ""
+    if override not in {"allow", "approval", "block"}:
+        override = ""
+
+    # Explicit denial always wins, including over stale session approval state.
+    if account == "block" or override == "block" or declined_in_session:
+        return "block"
+
+    if account == "approval":
+        permission = "approval"
+    elif account == "allow":
+        permission = "approval" if override == "approval" else "allow"
+    elif override == "approval":
+        permission = "approval"
+    else:
+        # A Bot's "allow" cannot turn an account's unspecified/default policy
+        # into a grant. Default to read-only low-risk access only.
+        inferred_risk, _, _ = policy_engine.classify_action_risk(tool_name, {})
+        permission = "allow" if is_read_only and inferred_risk == "low" else "approval"
+
+    if approved_in_session and permission != "block":
+        return "allow"
+    return permission
+
+
 _LIVE_FILE_PREVIEW_LIMIT = 16000
 
 
@@ -1016,23 +1054,14 @@ class ReActAgent:
                                 or perms.get(raw_name.replace("-", "_"))
                                 or perms.get(raw_name.replace("_", "-"))
                             )
-                            # Bot policies may narrow account access, never widen it.
-                            if account_perm == "block" or bot_override == "block":
-                                perm = "block"
-                            elif account_perm == "approval" or bot_override == "approval":
-                                perm = "approval"
-                            elif account_perm == "allow" or bot_override == "allow":
-                                perm = "allow"
-                            else:
-                                perm = None
-                            if perm is None:
-                                inferred_risk, _, _ = policy_engine.classify_action_risk(raw_name, {})
-                                perm = "allow" if is_read_only and inferred_risk == "low" else "approval"
-
-                            if raw_name.lower() in approved_tools:
-                                perm = "allow"
-                            elif raw_name.lower() in declined_tools:
-                                perm = "block"
+                            perm = _resolve_connector_tool_permission(
+                                account_permission=account_perm,
+                                bot_override=bot_override,
+                                is_read_only=is_read_only,
+                                tool_name=raw_name,
+                                approved_in_session=raw_name.lower() in approved_tools,
+                                declined_in_session=raw_name.lower() in declined_tools,
+                            )
 
                             if perm == "block":
                                 continue

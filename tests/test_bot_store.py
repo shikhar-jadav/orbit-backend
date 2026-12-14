@@ -98,3 +98,47 @@ def test_group_requires_two_to_six_bots():
         store.create_group("user-a", ["bot-a"])
     with pytest.raises(ValueError, match="up to six"):
         store.create_group("user-a", [f"bot-{i}" for i in range(7)])
+
+
+
+def test_create_bot_and_primary_dm_share_one_transaction():
+    connection = MagicMock()
+    profile = {
+        "id": "bot-a",
+        "user_id": "user-a",
+        "name": "Research",
+        "instructions": "Research carefully",
+    }
+    inserted_thread = {"thread_id": "123456789012"}
+    connection.execute.side_effect = [
+        MagicMock(fetchone=MagicMock(return_value=profile)),
+        MagicMock(),
+        MagicMock(fetchone=MagicMock(return_value=inserted_thread)),
+        MagicMock(),
+    ]
+    store = BotStore(_Database(connection))
+
+    result = store.create_bot("user-a", "Research", "Research carefully")
+
+    assert result["id"] == "bot-a"
+    assert connection.execute.call_count == 4
+    sql = [call.args[0] for call in connection.execute.call_args_list]
+    assert "INSERT INTO bots" in sql[0]
+    assert "INSERT INTO user_bot_settings" in sql[1]
+    assert "INSERT INTO threads" in sql[2]
+    assert "INSERT INTO bot_threads" in sql[3]
+    assert "is_primary" in sql[3]
+
+
+def test_get_bot_cleanup_thread_ids_includes_only_bot_dms_and_invalid_groups():
+    connection = MagicMock()
+    connection.execute.return_value.fetchall.return_value = [
+        {"thread_id": "bot-dm"},
+        {"thread_id": "group-that-will-have-one-member"},
+    ]
+    store = BotStore(_Database(connection))
+
+    result = store.get_bot_cleanup_thread_ids("user-a", "bot-a")
+
+    assert set(result) == {"bot-dm", "group-that-will-have-one-member"}
+    assert "UNION" in connection.execute.call_args.args[0]

@@ -856,6 +856,16 @@ class PostgresChatStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def list_thread_attachments(self, thread_id: str) -> list[dict[str, Any]]:
+        """Return storage metadata for every attachment owned by a conversation."""
+        with self._connection() as connection:
+            rows = connection.execute(
+                """SELECT attachment_id, storage_name
+                   FROM attachments WHERE thread_id = %s""",
+                (thread_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def get_thread_attachment_usage(self, thread_id: str) -> tuple[int, int]:
         with self._connection() as connection:
             row = connection.execute(
