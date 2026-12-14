@@ -4745,7 +4745,9 @@ async def start_event_integration_oauth_endpoint(
         "frontend_origin": frontend_origin,
         "created_at": now,
     }
-    return {"auth_url": auth_url, "provider": provider}
+    callback_parsed = urllib.parse.urlsplit(redirect_uri)
+    callback_origin = f"{callback_parsed.scheme}://{callback_parsed.netloc}"
+    return {"auth_url": auth_url, "provider": provider, "callback_origin": callback_origin}
 
 
 def _event_oauth_result_html(
