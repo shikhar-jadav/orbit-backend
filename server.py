@@ -3753,17 +3753,35 @@ async def delete_routine_endpoint(
 
 @app.post("/api/proactive/routines/webhook/qstash")
 async def qstash_routine_webhook(request: Request):
-    """Durable webhook invoked by Upstash QStash to execute scheduled routines with automated retries."""
+    """Verify QStash delivery before executing an enabled scheduled routine."""
+    from qstash_client import QStashClient
+
+    raw_body = await request.body()
+    signature = request.headers.get("Upstash-Signature", "")
+    verifier = QStashClient()
+    if not verifier.verify_signature(
+        raw_body, signature, expected_path=request.url.path
+    ):
+        raise HTTPException(status_code=401, detail="Invalid QStash signature.")
+
     try:
-        body = await request.json()
-    except Exception:
-        body = {}
+        body = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON payload must be an object.")
+
     routine_id = body.get("routine_id")
-    if not routine_id:
+    if not isinstance(routine_id, str) or not routine_id.strip():
         raise HTTPException(status_code=400, detail="routine_id is required.")
     routine = proactive_store.get_routine(routine_id)
     if not routine:
         raise HTTPException(status_code=404, detail="Routine not found.")
+    if not routine.get("enabled", False):
+        raise HTTPException(status_code=409, detail="Routine is disabled.")
+    if routine.get("trigger_type") not in (None, "", "schedule"):
+        raise HTTPException(status_code=409, detail="Routine is not a scheduled routine.")
+
     res = await proactive_engine.execute_routine_isolated(
         routine_id,
         trigger_source="qstash_cron",
