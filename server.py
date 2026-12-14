@@ -5949,6 +5949,7 @@ p {{ margin: 0; color: #a1a1aa; font-size: 13.5px; line-height: 1.5; }}
                 "token_endpoint": token_endpoint,
                 "client_id": client_id,
                 "client_secret": client_secret,
+                "token_endpoint_auth_method": session_info.get("token_auth_method", "client_secret_basic" if client_secret else "none"),
                 "expires_in": token_payload.get("expires_in"),
                 "scope": token_payload.get("scope"),
                 "updated_at": int(time.time()),
