@@ -580,15 +580,21 @@ async def revoke_mcp_oauth_token(
     *,
     client_id: Optional[str] = None,
     client_secret: Optional[str] = None,
+    token_type_hint: str = "access_token",
+    token_endpoint_auth_method: Optional[str] = None,
 ) -> None:
-    """Revoke a token without following redirects or contacting private endpoints."""
+    """Revoke an access or refresh token using the provider's advertised auth method."""
     endpoint = await _validate_mcp_url_target(revocation_endpoint, require_https=True)
-    payload = {"token": str(token), "token_type_hint": "access_token"}
-    auth = (
-        httpx.BasicAuth(str(client_id), str(client_secret))
-        if client_id and client_secret
-        else None
-    )
+    payload = {
+        "token": str(token),
+        "token_type_hint": str(token_type_hint or "access_token"),
+    }
+    if client_id:
+        payload, auth = _oauth_token_request_auth(
+            payload, client_id, client_secret, token_endpoint_auth_method
+        )
+    else:
+        auth = None
     response = await client.post(
         endpoint,
         data=payload,
