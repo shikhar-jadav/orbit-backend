@@ -486,7 +486,11 @@ def _oauth_token_request_auth(
     if selected == "client_secret_basic":
         if not client_secret:
             raise ValueError("OAuth provider requires a client secret for client_secret_basic.")
-        return payload, httpx.BasicAuth(str(client_id), str(client_secret))
+        # RFC 6749 client authentication uses HTTP Basic; do not send a second
+        # client identifier in the form body.
+        body = dict(payload)
+        body.pop("client_id", None)
+        return body, httpx.BasicAuth(str(client_id), str(client_secret))
     if selected == "client_secret_post":
         if not client_secret:
             raise ValueError("OAuth provider requires a client secret for client_secret_post.")
