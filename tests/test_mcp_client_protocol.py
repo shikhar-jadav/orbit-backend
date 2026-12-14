@@ -208,7 +208,8 @@ def test_oauth_token_endpoint_auth_methods():
     basic_payload, basic_auth = mcp_client._oauth_token_request_auth(
         payload, "orbit-client", "orbit-secret", "client_secret_basic"
     )
-    assert basic_payload == payload
+    assert "client_id" not in basic_payload
+    assert basic_payload["grant_type"] == "authorization_code"
     assert basic_auth is not None
     assert basic_auth.auth == ("orbit-client", "orbit-secret")
 
