@@ -3779,7 +3779,7 @@ async def qstash_routine_webhook(request: Request):
         raise HTTPException(status_code=404, detail="Routine not found.")
     if not routine.get("enabled", False):
         raise HTTPException(status_code=409, detail="Routine is disabled.")
-    if routine.get("trigger_type") not in (None, "", "schedule"):
+    if routine.get("trigger_type") not in ("timer", "cron"):
         raise HTTPException(status_code=409, detail="Routine is not a scheduled routine.")
 
     res = await proactive_engine.execute_routine_isolated(
