@@ -38,6 +38,23 @@ class BotStore:
                    VALUES (%s, %s) ON CONFLICT (user_id) DO NOTHING""",
                 (user_id, bot_id),
             )
+            # Create the permanent DM in the same transaction as the Bot
+            # profile. A failed thread insert rolls back the entire creation.
+            while True:
+                thread_id = str(secrets.randbelow(900_000_000_000) + 100_000_000_000)
+                inserted_thread = connection.execute(
+                    """INSERT INTO threads (thread_id, title, created_at, updated_at, user_id)
+                       VALUES (%s, %s, %s, %s, %s)
+                       ON CONFLICT (thread_id) DO NOTHING RETURNING thread_id""",
+                    (thread_id, name.strip(), now, now, user_id),
+                ).fetchone()
+                if inserted_thread:
+                    break
+            connection.execute(
+                """INSERT INTO bot_threads (thread_id, bot_id, user_id, created_at, is_primary)
+                   VALUES (%s, %s, %s, %s, TRUE)""",
+                (thread_id, bot_id, user_id, now),
+            )
         return dict(row)
 
     def list_bots(self, user_id: str) -> list[dict[str, Any]]:
