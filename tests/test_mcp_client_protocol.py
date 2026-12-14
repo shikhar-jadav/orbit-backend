@@ -199,3 +199,36 @@ async def test_per_user_dynamic_registration_isolation(monkeypatch):
     assert c1 != c2, "Different users must not share dynamically registered OAuth clients"
     assert c1 == c1_again
     assert len(calls) == 2
+
+
+
+def test_oauth_token_endpoint_auth_methods():
+    payload = {"grant_type": "authorization_code", "client_id": "orbit-client"}
+
+    basic_payload, basic_auth = mcp_client._oauth_token_request_auth(
+        payload, "orbit-client", "orbit-secret", "client_secret_basic"
+    )
+    assert basic_payload == payload
+    assert basic_auth is not None
+    assert basic_auth.auth == ("orbit-client", "orbit-secret")
+
+    post_payload, post_auth = mcp_client._oauth_token_request_auth(
+        payload, "orbit-client", "orbit-secret", "client_secret_post"
+    )
+    assert post_payload["client_secret"] == "orbit-secret"
+    assert post_auth is None
+
+    public_payload, public_auth = mcp_client._oauth_token_request_auth(
+        payload, "orbit-client", None, "none"
+    )
+    assert public_payload == payload
+    assert public_auth is None
+
+    with pytest.raises(ValueError, match="client secret"):
+        mcp_client._oauth_token_request_auth(
+            payload, "orbit-client", None, "client_secret_basic"
+        )
+    with pytest.raises(ValueError, match="Unsupported"):
+        mcp_client._oauth_token_request_auth(
+            payload, "orbit-client", "secret", "private_key_jwt"
+        )
