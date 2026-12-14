@@ -5825,6 +5825,7 @@ async def start_personal_connector_oauth(
             "token_endpoint": oauth_meta.get("token_endpoint"),
             "redirect_uri": redirect_uri,
             "mcp_url": mcp_url,
+            "resource": oauth_meta.get("resource") or mcp_url,
             "created_at": now_ts,
         })
 
@@ -5844,6 +5845,9 @@ async def start_personal_connector_oauth(
         }
         if scopes_list:
             auth_params["scope"] = " ".join(str(scope) for scope in scopes_list)
+        resource = oauth_meta.get("resource") or mcp_url
+        if resource:
+            auth_params["resource"] = resource
         if provider_spec:
             auth_params.update(provider_spec.extra_auth_params or {})
         auth_url = oauth_meta["authorization_endpoint"]
@@ -5932,6 +5936,7 @@ p {{ margin: 0; color: #a1a1aa; font-size: 13.5px; line-height: 1.5; }}
                 client_id=client_id,
                 client_secret=client_secret,
                 token_endpoint_auth_method=session_info.get("token_auth_method", "client_secret_basic" if client_secret else "none"),
+                resource=session_info.get("resource"),
             )
             access_token = token_payload.get("access_token")
             if not access_token:
@@ -5960,6 +5965,7 @@ p {{ margin: 0; color: #a1a1aa; font-size: 13.5px; line-height: 1.5; }}
                 "client_id": client_id,
                 "client_secret": client_secret,
                 "token_endpoint_auth_method": session_info.get("token_auth_method", "client_secret_basic" if client_secret else "none"),
+                "resource": session_info.get("resource"),
                 "expires_in": token_payload.get("expires_in"),
                 "scope": token_payload.get("scope"),
                 "updated_at": int(time.time()),
