@@ -1001,7 +1001,10 @@ async def delete_bot_endpoint(bot_id: str, current_user: Dict[str, Any] = Depend
         )
         for routine in owned_routines:
             routine_id = str(routine["id"])
-            hooks = provider_integration_store.list_github_hooks_for_routine(routine_id)
+            hooks = (
+                provider_integration_store.list_github_hooks_for_routine(routine_id)
+                if provider_integration_store is not None else []
+            )
             for hook in hooks:
                 account = provider_integration_store.get_account(hook["user_id"], "github")
                 if not account:
