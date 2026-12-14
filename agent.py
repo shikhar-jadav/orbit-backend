@@ -569,6 +569,8 @@ async def _execute_mcp_tool_with_auto_refresh(
                         refresh_token=refresh_token,
                         client_id=client_id,
                         client_secret=client_secret,
+                        token_endpoint_auth_method=oauth_tokens.get("token_endpoint_auth_method"),
+                        resource=oauth_tokens.get("resource"),
                     )
                     new_acc = new_payload.get("access_token")
                     if new_acc:

@@ -475,6 +475,31 @@ async def register_mcp_oauth_client(
     return result
 
 
+def _oauth_token_request_auth(
+    payload: Dict[str, str],
+    client_id: str,
+    client_secret: Optional[str],
+    method: Optional[str],
+) -> Tuple[Dict[str, str], Optional[httpx.BasicAuth]]:
+    """Apply the OAuth client's advertised token-endpoint authentication method."""
+    selected = (method or ("client_secret_basic" if client_secret else "none")).strip().lower()
+    if selected == "client_secret_basic":
+        if not client_secret:
+            raise ValueError("OAuth provider requires a client secret for client_secret_basic.")
+        # RFC 6749 client authentication uses HTTP Basic; do not send a second
+        # client identifier in the form body.
+        body = dict(payload)
+        body.pop("client_id", None)
+        return body, httpx.BasicAuth(str(client_id), str(client_secret))
+    if selected == "client_secret_post":
+        if not client_secret:
+            raise ValueError("OAuth provider requires a client secret for client_secret_post.")
+        return {**payload, "client_secret": str(client_secret)}, None
+    if selected == "none":
+        return payload, None
+    raise ValueError(f"Unsupported OAuth token endpoint authentication method: {selected}")
+
+
 async def exchange_mcp_oauth_code(
     client: httpx.AsyncClient,
     *,
@@ -484,8 +509,10 @@ async def exchange_mcp_oauth_code(
     code_verifier: str,
     client_id: str,
     client_secret: Optional[str] = None,
+    token_endpoint_auth_method: Optional[str] = None,
+    resource: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Exchange an authorization code using PKCE and a validated token endpoint."""
+    """Exchange an authorization code using PKCE and the provider's token auth method."""
     endpoint = await _validate_mcp_url_target(token_endpoint, require_https=True)
     safe_redirect_uri = await _validate_mcp_oauth_redirect_uri(redirect_uri)
     payload = {
@@ -495,7 +522,11 @@ async def exchange_mcp_oauth_code(
         "code_verifier": str(code_verifier),
         "client_id": str(client_id),
     }
-    auth = httpx.BasicAuth(str(client_id), str(client_secret)) if client_secret else None
+    if resource:
+        payload["resource"] = str(resource)
+    payload, auth = _oauth_token_request_auth(
+        payload, client_id, client_secret, token_endpoint_auth_method
+    )
     response = await client.post(
         endpoint,
         data=payload,
@@ -504,7 +535,10 @@ async def exchange_mcp_oauth_code(
         follow_redirects=False,
     )
     response.raise_for_status()
-    data = response.json()
+    try:
+        data = response.json()
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("OAuth token endpoint returned invalid JSON.") from exc
     if not isinstance(data, dict) or not data.get("access_token"):
         raise RuntimeError("OAuth token endpoint did not return an access_token.")
     return data
@@ -516,15 +550,22 @@ async def refresh_mcp_oauth_token(
     refresh_token: str,
     client_id: str,
     client_secret: Optional[str] = None,
+    *,
+    token_endpoint_auth_method: Optional[str] = None,
+    resource: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Rotate OAuth tokens using a validated HTTPS token endpoint."""
+    """Rotate OAuth tokens using the provider's token-endpoint authentication method."""
     endpoint = await _validate_mcp_url_target(token_endpoint, require_https=True)
     payload = {
         "grant_type": "refresh_token",
         "refresh_token": str(refresh_token),
         "client_id": str(client_id),
     }
-    auth = httpx.BasicAuth(str(client_id), str(client_secret)) if client_secret else None
+    if resource:
+        payload["resource"] = str(resource)
+    payload, auth = _oauth_token_request_auth(
+        payload, client_id, client_secret, token_endpoint_auth_method
+    )
     response = await client.post(
         endpoint,
         data=payload,
@@ -533,7 +574,10 @@ async def refresh_mcp_oauth_token(
         follow_redirects=False,
     )
     response.raise_for_status()
-    data = response.json()
+    try:
+        data = response.json()
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise RuntimeError("OAuth refresh endpoint returned invalid JSON.") from exc
     if not isinstance(data, dict) or not data.get("access_token"):
         raise RuntimeError("OAuth token endpoint did not return an access_token.")
     return data
@@ -546,15 +590,21 @@ async def revoke_mcp_oauth_token(
     *,
     client_id: Optional[str] = None,
     client_secret: Optional[str] = None,
+    token_type_hint: str = "access_token",
+    token_endpoint_auth_method: Optional[str] = None,
 ) -> None:
-    """Revoke a token without following redirects or contacting private endpoints."""
+    """Revoke an access or refresh token using the provider's advertised auth method."""
     endpoint = await _validate_mcp_url_target(revocation_endpoint, require_https=True)
-    payload = {"token": str(token), "token_type_hint": "access_token"}
-    auth = (
-        httpx.BasicAuth(str(client_id), str(client_secret))
-        if client_id and client_secret
-        else None
-    )
+    payload = {
+        "token": str(token),
+        "token_type_hint": str(token_type_hint or "access_token"),
+    }
+    if client_id:
+        payload, auth = _oauth_token_request_auth(
+            payload, client_id, client_secret, token_endpoint_auth_method
+        )
+    else:
+        auth = None
     response = await client.post(
         endpoint,
         data=payload,
