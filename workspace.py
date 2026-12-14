@@ -215,6 +215,18 @@ def sync_workspace_dir(thread_id: Optional[str] = None) -> None:
     _workspace_storage.sync_directory(workspace_dir, f"workspaces/{safe_tid}")
 
 
+def delete_workspace(thread_id: str) -> None:
+    """Remove a Bot/thread workspace from local cache and durable object storage."""
+    safe_tid = _safe_thread_id(str(thread_id))
+    if _workspace_storage is not None:
+        _workspace_storage.delete_prefix(f"workspaces/{safe_tid}")
+    target_dir = (WORKSPACE_ROOT / safe_tid).resolve()
+    if target_dir.parent == WORKSPACE_ROOT.resolve() and target_dir.is_dir():
+        shutil.rmtree(target_dir)
+    with _workspace_hydration_lock:
+        _hydrated_workspaces.discard(safe_tid)
+
+
 def _relative_workspace_path(path: Path, thread_id: str) -> str:
     return path.relative_to(get_workspace_dir(thread_id)).as_posix()
 
