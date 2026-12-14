@@ -992,6 +992,14 @@ async def delete_bot_endpoint(bot_id: str, current_user: Dict[str, Any] = Depend
 
     cleanup_thread_ids = bot_store.get_bot_cleanup_thread_ids(user_id, bot_id)
     workspace_id = f"bot_{bot_id}"
+    attachment_storage_names: list[str] = []
+    if chat_store is not None:
+        for thread_id in cleanup_thread_ids:
+            attachment_storage_names.extend(
+                str(item.get("storage_name") or "")
+                for item in chat_store.list_thread_attachments(thread_id)
+                if item.get("storage_name")
+            )
 
     # Remove provider-side webhooks before deleting their database records. If a
     # provider cannot be reached, retain the Bot so the user can retry cleanup.
@@ -1034,6 +1042,17 @@ async def delete_bot_endpoint(bot_id: str, current_user: Dict[str, Any] = Depend
 
     if not bot_store.delete_bot(user_id, bot_id):
         raise HTTPException(status_code=404, detail="Bot not found.")
+
+    if object_storage is not None:
+        for storage_name in attachment_storage_names:
+            try:
+                object_storage.delete(storage_name)
+            except Exception:
+                logging.getLogger("orbit.bots").exception(
+                    "Bot %s was deleted but attachment object cleanup failed for %s.",
+                    bot_id,
+                    storage_name,
+                )
 
     # External object storage and vector stores cannot share a SQL transaction;
     # cleanup is idempotent and best-effort after the authoritative DB deletion.
