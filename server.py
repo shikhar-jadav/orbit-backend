@@ -8662,12 +8662,13 @@ async def _sync_marketplace_remote_mcp(
         existing_list = chat_store.list_personal_connectors_for_user(user_id)
     except Exception:
         existing_list = []
+    # Never attach a Marketplace entry to a personal connector by display name:
+    # names are not unique and this could silently reuse another server's credentials.
     existing = next(
         (
             item
             for item in existing_list
-            if (item.get("advanced") or {}).get("marketplace_id") == connector_id
-            or item.get("name") == target["name"]
+            if str((item.get("advanced") or {}).get("marketplace_id") or "") == connector_id
         ),
         None,
     )
