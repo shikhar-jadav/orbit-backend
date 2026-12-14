@@ -5645,13 +5645,23 @@ async def disconnect_personal_connector(
     if rev_endpoint and oauth_tokens.get("access_token"):
         try:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
-                await mcp_client.revoke_mcp_oauth_token(
-                    client,
-                    rev_endpoint,
-                    oauth_tokens["access_token"],
-                    client_id=oauth_tokens.get("client_id"),
-                    client_secret=oauth_tokens.get("client_secret"),
-                )
+                for token_value, token_hint in (
+                    (oauth_tokens.get("access_token"), "access_token"),
+                    (oauth_tokens.get("refresh_token"), "refresh_token"),
+                ):
+                    if token_value:
+                        try:
+                            await mcp_client.revoke_mcp_oauth_token(
+                                client,
+                                rev_endpoint,
+                                token_value,
+                                client_id=oauth_tokens.get("client_id"),
+                                client_secret=oauth_tokens.get("client_secret"),
+                                token_type_hint=token_hint,
+                                token_endpoint_auth_method=oauth_tokens.get("token_endpoint_auth_method"),
+                            )
+                        except Exception:
+                            continue
         except Exception:
             pass
 
@@ -8665,13 +8675,23 @@ async def _sync_marketplace_remote_mcp(
             if rev_endpoint and oauth_tokens.get("access_token"):
                 try:
                     async with httpx.AsyncClient(timeout=8.0, follow_redirects=False, trust_env=False) as client:
-                        await mcp_client.revoke_mcp_oauth_token(
-                            client,
-                            rev_endpoint,
-                            oauth_tokens["access_token"],
-                            client_id=oauth_tokens.get("client_id"),
-                            client_secret=oauth_tokens.get("client_secret"),
-                        )
+                        for token_value, token_hint in (
+                            (oauth_tokens.get("access_token"), "access_token"),
+                            (oauth_tokens.get("refresh_token"), "refresh_token"),
+                        ):
+                            if token_value:
+                                try:
+                                    await mcp_client.revoke_mcp_oauth_token(
+                                        client,
+                                        rev_endpoint,
+                                        token_value,
+                                        client_id=oauth_tokens.get("client_id"),
+                                        client_secret=oauth_tokens.get("client_secret"),
+                                        token_type_hint=token_hint,
+                                        token_endpoint_auth_method=oauth_tokens.get("token_endpoint_auth_method"),
+                                    )
+                                except Exception:
+                                    continue
                 except Exception:
                     pass
             adv.pop("oauth_tokens", None)
