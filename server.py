@@ -4,6 +4,7 @@ import json
 import asyncio
 import base64
 import html
+import hashlib
 import httpx
 import math
 import logging
@@ -2341,51 +2342,69 @@ class PersonalConnectorTokenAuthRequest(BaseModel):
     token: str = Field(..., min_length=1)
 
 
-PENDING_MCP_OAUTH_SESSIONS: Dict[str, Dict[str, Any]] = {}
-_MCP_OAUTH_STATE_SECRET: Optional[str] = None
-
-
-def _get_mcp_oauth_state_secret() -> str:
-    global _MCP_OAUTH_STATE_SECRET
-    if _MCP_OAUTH_STATE_SECRET is None:
-        _MCP_OAUTH_STATE_SECRET = (
-            os.getenv("SECRET_KEY")
-            or os.getenv("JWT_SECRET")
-            or os.getenv("ORBIT_ENCRYPTION_KEY")
-            or secrets.token_hex(32)
-        )
-    return _MCP_OAUTH_STATE_SECRET
-
-
 def _generate_mcp_oauth_state(user_id: str, connector_id: str) -> str:
-    """Generate a CSRF-resistant OAuth state token bound to user_id and connector_id."""
-    import hmac as _hmac_mod
-    nonce = secrets.token_hex(16)
-    payload = f"{user_id}:{connector_id}:{nonce}"
-    sig = _hmac_mod.new(
-        _get_mcp_oauth_state_secret().encode("utf-8"),
-        payload.encode("utf-8"),
-        "sha256",
-    ).hexdigest()
-    return f"mcp_{sig}_{nonce}"
+    """Generate an unguessable OAuth state; ownership is bound by its durable DB record."""
+    if not str(user_id or "").strip() or not str(connector_id or "").strip():
+        raise ValueError("OAuth state requires an owner and connector.")
+    return "mcp_" + secrets.token_urlsafe(32)
 
 
-def _validate_mcp_oauth_state(state: str, user_id: str, connector_id: str) -> bool:
-    """Verify that an OAuth state token matches the expected user_id and connector_id."""
-    import hmac as _hmac_mod
-    if not state or not state.startswith("mcp_"):
-        return False
-    parts = state.split("_", 2)
-    if len(parts) != 3:
-        return False
-    _, received_sig, nonce = parts
-    payload = f"{user_id}:{connector_id}:{nonce}"
-    expected_sig = _hmac_mod.new(
-        _get_mcp_oauth_state_secret().encode("utf-8"),
-        payload.encode("utf-8"),
-        "sha256",
-    ).hexdigest()
-    return _hmac_mod.compare_digest(received_sig, expected_sig)
+def _persist_mcp_oauth_session(state: str, session: Dict[str, Any]) -> None:
+    """Persist a short-lived, encrypted OAuth session so callbacks survive restarts."""
+    if chat_store is None:
+        raise RuntimeError("Application storage is not initialized.")
+    state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
+    user_id = str(session.get("user_id") or "")
+    integration = f"mcp_oauth_session:{state_hash}"
+    vault = chat_store.credential_vault
+    encrypted_payload = vault.encrypt_text(
+        json.dumps(session, ensure_ascii=False),
+        user_id=user_id,
+        integration=integration,
+    )
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=15)
+    with chat_store.database.connection() as connection:
+        connection.execute("DELETE FROM mcp_oauth_sessions WHERE expires_at <= now()")
+        connection.execute(
+            """
+            INSERT INTO mcp_oauth_sessions (state_hash, user_id, payload_ciphertext, expires_at)
+            VALUES (%s, %s, %s, %s)
+            """,
+            (state_hash, user_id, encrypted_payload, expires_at),
+        )
+
+
+def _consume_mcp_oauth_session(state: str) -> Optional[Dict[str, Any]]:
+    """Atomically consume a one-time OAuth state and decrypt its server-side payload."""
+    if chat_store is None or not state or not state.startswith("mcp_"):
+        return None
+    state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
+    with chat_store.database.connection() as connection:
+        row = connection.execute(
+            """
+            DELETE FROM mcp_oauth_sessions
+            WHERE state_hash = %s AND expires_at > now()
+            RETURNING user_id, payload_ciphertext
+            """,
+            (state_hash,),
+        ).fetchone()
+    if not row:
+        return None
+    user_id = str(row["user_id"])
+    integration = f"mcp_oauth_session:{state_hash}"
+    try:
+        raw = chat_store.credential_vault.decrypt_text(
+            str(row["payload_ciphertext"]),
+            user_id=user_id,
+            integration=integration,
+        )
+        session = json.loads(raw)
+    except Exception as exc:
+        logging.warning("[MCP OAuth] Could not recover encrypted OAuth session: %s", exc)
+        return None
+    if not isinstance(session, dict) or str(session.get("user_id") or "") != user_id:
+        return None
+    return session
 PENDING_EVENT_OAUTH_STATES: Dict[str, Dict[str, Any]] = {}
 GMAIL_WATCH_RENEWAL_TASK: Optional[asyncio.Task] = None
 ACTIVE_CHAT_INTERRUPTS: Dict[str, asyncio.Future] = {}
@@ -5770,44 +5789,59 @@ async def start_personal_connector_oauth(
         code_verifier, code_challenge = mcp_client.generate_pkce_pair()
         state = _generate_mcp_oauth_state(user_id, connector_id)
 
-        now_ts = time.time()
-        for k in list(PENDING_MCP_OAUTH_SESSIONS.keys()):
-            if now_ts - PENDING_MCP_OAUTH_SESSIONS[k].get("created_at", 0) > 900:
-                PENDING_MCP_OAUTH_SESSIONS.pop(k, None)
+        supported_auth_methods = oauth_meta.get("token_endpoint_auth_methods_supported") or []
+        token_auth_method = "client_secret_basic" if client_secret else "none"
+        if supported_auth_methods and token_auth_method not in supported_auth_methods:
+            if client_secret and "client_secret_post" in supported_auth_methods:
+                token_auth_method = "client_secret_post"
+            elif "none" in supported_auth_methods:
+                token_auth_method = "none"
+            else:
+                raise HTTPException(
+                    status_code=422,
+                    detail="The MCP provider requires an unsupported OAuth token authentication method.",
+                )
 
-        PENDING_MCP_OAUTH_SESSIONS[state] = {
+        now_ts = time.time()
+        _persist_mcp_oauth_session(state, {
             "connector_id": connector_id,
             "user_id": current_user["user_id"],
             "code_verifier": code_verifier,
             "client_id": client_id,
             "client_secret": client_secret,
+            "token_auth_method": token_auth_method,
             "token_endpoint": oauth_meta.get("token_endpoint"),
             "redirect_uri": redirect_uri,
             "mcp_url": mcp_url,
             "created_at": now_ts,
-        }
+        })
 
-        scopes_list = oauth_meta.get("scopes") or ["default"]
-        scopes_str = "+".join(scopes_list)
-        auth_endpoint = oauth_meta["authorization_endpoint"]
-        sep = "&" if "?" in auth_endpoint else "?"
-        auth_url = (
-            f"{auth_endpoint}{sep}"
-            f"response_type=code"
-            f"&client_id={urllib.parse.quote(client_id, safe='')}"
-            f"&redirect_uri={urllib.parse.quote(redirect_uri, safe='')}"
-            f"&scope={scopes_str}"
-            f"&state={state}"
-            f"&code_challenge={code_challenge}"
-            f"&code_challenge_method=S256"
-            f"&access_type=offline"
-            f"&prompt=consent"
+        provider_spec = oauth_providers.get_provider_oauth_spec(provider_key)
+        scopes_list = (
+            oauth_meta.get("scopes_supported")
+            or oauth_meta.get("scopes")
+            or (list(provider_spec.default_scopes) if provider_spec else [])
         )
+        auth_params = {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+        }
+        if scopes_list:
+            auth_params["scope"] = " ".join(str(scope) for scope in scopes_list)
+        if provider_spec:
+            auth_params.update(provider_spec.extra_auth_params or {})
+        auth_url = oauth_meta["authorization_endpoint"]
+        auth_url += ("&" if "?" in auth_url else "?") + urllib.parse.urlencode(auth_params)
         return {
             "needs_oauth": True,
             "auth_url": auth_url,
             "state": state,
             "connector_id": connector_id,
+            "callback_origin": base_url,
         }
 
 
@@ -5820,6 +5854,8 @@ async def connector_oauth_callback(
     error_description: Optional[str] = None,
 ):
     if error or not state or not code:
+        if state:
+            _consume_mcp_oauth_session(state)
         err_msg = error_description or error or "Authorization was not completed."
         return HTMLResponse(
             content=f"""<!DOCTYPE html>
@@ -5851,7 +5887,7 @@ p {{ margin: 0; color: #a1a1aa; font-size: 13.5px; line-height: 1.5; }}
             status_code=200,
         )
 
-    session_info = PENDING_MCP_OAUTH_SESSIONS.pop(state, None)
+    session_info = _consume_mcp_oauth_session(state)
     if not session_info:
         return HTMLResponse(
             content="""<!DOCTYPE html>
@@ -5864,15 +5900,8 @@ p {{ margin: 0; color: #a1a1aa; font-size: 13.5px; line-height: 1.5; }}
 
     user_id = session_info["user_id"]
     connector_id = session_info["connector_id"]
-    if not _validate_mcp_oauth_state(state, user_id, connector_id):
-        return HTMLResponse(
-            content="""<!DOCTYPE html>
-<html><body style="background:#121214;color:#f4f4f5;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;">
-<div style="text-align:center;"><h2>Invalid OAuth State</h2><p>OAuth state validation failed. Please try connecting again.</p></div>
-<script>setTimeout(() => window.close(), 2500);</script>
-</body></html>""",
-            status_code=400,
-        )
+    if not user_id or not connector_id or not state.startswith('mcp_'):
+        raise HTTPException(status_code=400, detail="Invalid OAuth state.")
     token_endpoint = session_info["token_endpoint"]
     redirect_uri = session_info["redirect_uri"]
     code_verifier = session_info["code_verifier"]
@@ -5890,6 +5919,7 @@ p {{ margin: 0; color: #a1a1aa; font-size: 13.5px; line-height: 1.5; }}
                 code_verifier=code_verifier,
                 client_id=client_id,
                 client_secret=client_secret,
+                token_endpoint_auth_method=session_info.get("token_auth_method", "client_secret_basic" if client_secret else "none"),
             )
             access_token = token_payload.get("access_token")
             if not access_token:
