@@ -506,6 +506,7 @@ async def exchange_mcp_oauth_code(
     client_id: str,
     client_secret: Optional[str] = None,
     token_endpoint_auth_method: Optional[str] = None,
+    resource: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Exchange an authorization code using PKCE and the provider's token auth method."""
     endpoint = await _validate_mcp_url_target(token_endpoint, require_https=True)
@@ -517,6 +518,8 @@ async def exchange_mcp_oauth_code(
         "code_verifier": str(code_verifier),
         "client_id": str(client_id),
     }
+    if resource:
+        payload["resource"] = str(resource)
     payload, auth = _oauth_token_request_auth(
         payload, client_id, client_secret, token_endpoint_auth_method
     )
@@ -545,6 +548,7 @@ async def refresh_mcp_oauth_token(
     client_secret: Optional[str] = None,
     *,
     token_endpoint_auth_method: Optional[str] = None,
+    resource: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Rotate OAuth tokens using the provider's token-endpoint authentication method."""
     endpoint = await _validate_mcp_url_target(token_endpoint, require_https=True)
@@ -553,6 +557,8 @@ async def refresh_mcp_oauth_token(
         "refresh_token": str(refresh_token),
         "client_id": str(client_id),
     }
+    if resource:
+        payload["resource"] = str(resource)
     payload, auth = _oauth_token_request_auth(
         payload, client_id, client_secret, token_endpoint_auth_method
     )
