@@ -335,6 +335,48 @@ class MemoryStoreManager:
         except Exception as exc:
             logger.debug("Qdrant sync delete skipped: %s", exc)
 
+    def delete_namespace_prefix(self, namespace_prefix: Tuple[str, ...]) -> int:
+        """Delete all memory items beneath a namespace prefix, including vector copies."""
+        prefix = self._normalize_namespace(namespace_prefix)
+        if not prefix:
+            raise ValueError("A non-empty memory namespace prefix is required.")
+
+        if self._is_postgres and self._dedicated_conn is not None:
+            rows = self._dedicated_conn.execute(
+                """SELECT namespace, key FROM orbit_memory_items
+                   WHERE namespace[1:cardinality(%s::text[])] = %s::text[]""",
+                (list(prefix), list(prefix)),
+            ).fetchall()
+            self._dedicated_conn.execute(
+                """DELETE FROM orbit_memory_items
+                   WHERE namespace[1:cardinality(%s::text[])] = %s::text[]""",
+                (list(prefix), list(prefix)),
+            )
+            items = [(tuple(row["namespace"] or ()), str(row["key"])) for row in rows]
+        else:
+            with self._memory_lock:
+                items = [
+                    (namespace, key)
+                    for namespace, key in self._memory
+                    if namespace[:len(prefix)] == prefix
+                ]
+                for namespace, key in items:
+                    self._memory.pop((namespace, key), None)
+
+        with self._agent_context_cache_lock:
+            for namespace, _ in items:
+                if namespace:
+                    self._agent_context_cache.pop(namespace[0], None)
+
+        vector = self._qdrant_vector
+        if vector and getattr(vector, "is_ready", False):
+            for namespace, key in items:
+                try:
+                    vector.delete_memory(key, namespace[0] if namespace else "default_user", namespace)
+                except Exception as exc:
+                    logger.warning("Could not remove deleted Bot memory %s from Qdrant: %s", key, exc)
+        return len(items)
+
     @staticmethod
     def _value_matches_filter(value: Any, filter_data: Dict[str, Any]) -> bool:
         if not isinstance(value, dict):
