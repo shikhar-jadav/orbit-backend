@@ -35,7 +35,11 @@ class BotStore:
                 raise RuntimeError("Bot creation did not return the inserted profile.")
             connection.execute(
                 """INSERT INTO user_bot_settings (user_id, primary_bot_id)
-                   VALUES (%s, %s) ON CONFLICT (user_id) DO NOTHING""",
+                   VALUES (%s, %s)
+                   ON CONFLICT (user_id) DO UPDATE
+                   SET primary_bot_id = EXCLUDED.primary_bot_id,
+                       updated_at = NOW()
+                   WHERE user_bot_settings.primary_bot_id IS NULL""",
                 (user_id, bot_id),
             )
             # Create the permanent DM in the same transaction as the Bot
