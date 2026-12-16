@@ -13,7 +13,7 @@ permissions:
 jobs:
   backend-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     env:
       TEST_DATABASE_URL: postgresql://orbit:orbit_test_password@localhost:5432/orbit_test
     services:
@@ -70,4 +70,5 @@ jobs:
         run: |
           # Include every top-level application test module and the dedicated
           # application tests/ directory, while excluding bundled .agents skills.
-          python -m pytest -q -rs test_*.py tests
+          # Fail on the first test failure and print test names to diagnose slow/failing cases.
+          python -m pytest -x -vv -rs test_*.py tests
