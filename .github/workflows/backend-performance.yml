@@ -18,7 +18,7 @@ jobs:
       TEST_DATABASE_URL: postgresql://orbit:orbit_test_password@localhost:5432/orbit_test
     services:
       postgres:
-        image: postgres:16
+        image: ghcr.io/zalando/spilo-15:latest
         env:
           POSTGRES_USER: orbit
           POSTGRES_PASSWORD: orbit_test_password
