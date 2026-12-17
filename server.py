@@ -391,19 +391,28 @@ def _cleanup_thread_assets(thread_ids: List[str], storage_names: List[str]) -> N
         if storage_name:
             object_storage.delete(storage_name)
     ws_root = WORKSPACE_ROOT.resolve()
-    for tid in thread_ids:
-        safe_tid = "".join(c for c in tid if c.isalnum() or c in ("-", "_"))
+    # User deletion must also remove bot workspaces, which are keyed by bot ID
+    # rather than thread ID. Collect bot workspace IDs before deleting bot rows.
+    bot_workspace_ids: List[str] = []
+    if bot_store is not None:
+        for tid in thread_ids:
+            try:
+                bot = bot_store.get_bot_for_thread("", str(tid))
+                if bot:
+                    bot_workspace_ids.append(f"bot_{bot['id']}")
+            except Exception:
+                logging.getLogger("orbit.account_cleanup").exception(
+                    "Could not resolve bot workspace for thread %s", tid
+                )
+    for workspace_id in [*thread_ids, *bot_workspace_ids]:
+        safe_tid = "".join(c for c in str(workspace_id) if c.isalnum() or c in ("-", "_"))
         if not safe_tid:
             continue
         object_storage.delete_prefix(f"workspaces/{safe_tid}")
         target_dir = (ws_root / safe_tid).resolve()
         if target_dir.parent == ws_root and target_dir.is_dir():
             shutil.rmtree(target_dir, ignore_errors=True)
-
-
-def _get_object_storage() -> S3ObjectStorage:
-    if object_storage is None:
-        raise RuntimeError("The S3-compatible object storage is not initialized.")
+       raise RuntimeError("The S3-compatible object storage is not initialized.")
     return object_storage
 
 
