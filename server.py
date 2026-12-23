@@ -214,6 +214,12 @@ app = FastAPI(
 )
 
 
+@app.get("/health", include_in_schema=False)
+async def health_check():
+    """Lightweight liveness endpoint for deployment health checks."""
+    return {"status": "ok"}
+
+
 @app.exception_handler(CredentialReconnectRequiredError)
 async def _credential_reconnect_exception_handler(_request: Request, exc: CredentialReconnectRequiredError):
     return JSONResponse(status_code=409, content={"detail": str(exc)})
