@@ -8418,9 +8418,20 @@ async def delete_auth_account(
             detail="Promote another user to administrator before deleting the sole admin account.",
         )
 
-    _invalidate_user_session_caches(current_user["user_id"])
-    cleanup = chat_store.delete_user(current_user["user_id"])
-    _cleanup_thread_assets(cleanup["thread_ids"], cleanup["storage_names"])
+    user_id = str(current_user["user_id"])
+    # Bot conversations use a shared Bot workspace (bot_<bot_id>) rather than
+    # the individual DM thread workspace. Capture those IDs before the user
+    # delete cascades the Bot rows, then remove every associated object prefix.
+    bot_workspace_ids = [
+        f"bot_{bot['id']}"
+        for bot in (bot_store.list_bots(user_id) if bot_store is not None else [])
+        if bot.get("id")
+    ]
+
+    _invalidate_user_session_caches(user_id)
+    cleanup = chat_store.delete_user(user_id)
+    workspace_ids = [*cleanup["thread_ids"], *bot_workspace_ids]
+    _cleanup_thread_assets(workspace_ids, cleanup["storage_names"])
     auth.clear_session_cookie(response, request)
     return {"deleted": True}
 
