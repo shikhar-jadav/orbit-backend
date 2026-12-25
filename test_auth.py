@@ -429,7 +429,7 @@ def test_admin_user_controls_and_account_deletion_cascade(isolated_env):
     assert ws_dir.is_dir()
     assert any(key.startswith("uploads/") for key in storage.objects)
     assert any(key.startswith("workspaces/") and key.endswith("/temp.py") for key in storage.objects)
-    assert any(key.startswith("workspaces/") and key.endswith("/inputs/note.txt") for key in storage.objects)
+    assert any(key.startswith("workspaces/") and re.search(r"/inputs/[0-9a-f]{12}_note\\.txt$", key) for key in storage.objects)
 
     # Wrong password rejected
     assert (
