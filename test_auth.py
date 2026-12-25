@@ -8,6 +8,7 @@ import pytest
 import auth
 import server
 import workspace
+from bot_store import BotStore
 from chat_store import PostgresChatStore
 from conftest import MemoryObjectStorage
 
@@ -347,7 +348,7 @@ def test_profile_password_sessions_and_recovery_codes(isolated_env):
     assert len(regen.json()["recovery_codes"]) == 8
 
 
-def test_admin_user_controls_and_account_deletion_cascade(isolated_env):
+def test_admin_user_controls_and_account_deletion_cascade(isolated_env, postgres_database, monkeypatch):
     _, storage, ws_root = isolated_env
     admin_client = TestClient(server.app)
     member_client = TestClient(server.app)
@@ -362,6 +363,13 @@ def test_admin_user_controls_and_account_deletion_cascade(isolated_env):
     ).json()
     admin_id = admin_res["user"]["user_id"]
     member_id = member_res["user"]["user_id"]
+
+    # Bot files live under the Bot shared workspace, not its DM thread ID.
+    test_bot_store = BotStore(postgres_database)
+    monkeypatch.setattr(server, "bot_store", test_bot_store)
+    bot = test_bot_store.create_bot(member_id, "Cleanup Bot", "Test account cleanup.")
+    bot_workspace_id = "bot_" + str(bot["id"])
+    workspace.write_file("bot-output.md", "private bot workspace data", thread_id=bot_workspace_id)
 
     # Non-admin blocked from admin endpoints
     assert member_client.get("/auth/admin/users").status_code == 403
@@ -448,6 +456,7 @@ def test_admin_user_controls_and_account_deletion_cascade(isolated_env):
     )
     assert del_ok.status_code == 200
     assert not ws_dir.exists()
+    assert not any(key.startswith("workspaces/" + bot_workspace_id + "/") for key in storage.objects)
     assert storage.objects == {}
     assert member_client.get("/auth/session").json()["authenticated"] is False
 
