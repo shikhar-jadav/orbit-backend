@@ -1596,7 +1596,7 @@ async def test_mcp_oauth_token_auto_refresh_on_401(isolated_env, monkeypatch):
             return "SUCCESS:Notion pages retrieved with fresh token!"
         raise RuntimeError("Unexpected token: " + auth)
 
-    async def fake_refresh_token(client, token_endpoint, refresh_token, client_id, client_secret=None):
+    async def fake_refresh_token(client, token_endpoint, refresh_token, client_id, client_secret=None, token_endpoint_auth_method=None, resource=None):
         call_count["refreshes"] += 1
         assert refresh_token == "valid_refresh_token_xyz"
         return {
