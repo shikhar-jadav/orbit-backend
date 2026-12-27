@@ -2605,6 +2605,10 @@ class PostgresChatStore:
             for row in rows
         ]
 
+    def list_personal_connectors_for_user(self, user_id: str) -> list[dict[str, Any]]:
+        """List a user's connectors without exposing encrypted credential values."""
+        return self.get_personal_connectors(user_id, include_secrets=False)
+
     def get_personal_connector(
         self, user_id: str, connector_id: str, include_secrets: bool = False
     ) -> Optional[dict[str, Any]]:
