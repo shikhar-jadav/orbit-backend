@@ -66,12 +66,14 @@ jobs:
             memory_store.py mcp_client.py qdrant_vector.py chat_store.py task_engine.py \
             credential_vault.py policy_engine.py proactive_engine.py proactive_integrations.py
 
-      - name: Isolate the next test after the previous 55% stall
+      - name: Run focused MCP and interrupt-resume regressions
         env:
           PYTHONUNBUFFERED: "1"
         run: |
           python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
             test_settings_capabilities.py::test_personal_mcp_connectors_probe_connect_permissions_and_isolation
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            test_settings_capabilities.py::test_chat_stream_interrupt_pause_and_resume_same_loop
 
       - name: Run the complete Orbit application test suite
         env:
