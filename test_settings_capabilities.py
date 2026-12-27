@@ -1169,6 +1169,11 @@ async def test_chat_stream_interrupt_pause_and_resume_same_loop(isolated_env, mo
 
     active_interrupts: Dict[str, asyncio.Future] = {}
     active_interrupt_owners: Dict[str, str] = {}
+    # The HTTP resume endpoint resolves the live Future through these server-level
+    # registries. Share the same dictionaries with the direct agent stream here,
+    # just as chat_stream_endpoint does in production.
+    monkeypatch.setattr(server, "ACTIVE_CHAT_INTERRUPTS", active_interrupts)
+    monkeypatch.setattr(server, "ACTIVE_CHAT_INTERRUPT_OWNERS", active_interrupt_owners)
     events = []
     interrupt_captured = None
 
