@@ -366,6 +366,10 @@ class _MockStreamResponse:
         if json_data is not None and not text:
             text = json.dumps(json_data)
             raw_headers.setdefault("content-type", "application/json")
+        elif lines is not None and not text:
+            # httpx-sse consumes response.aiter_text(), not aiter_lines().
+            # Keep the line fixture and the underlying response body consistent.
+            text = "\\n".join(lines) + "\\n"
         self.headers = httpx.Headers(raw_headers)
         self._text = text
         self.text = text
