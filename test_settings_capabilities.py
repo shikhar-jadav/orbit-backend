@@ -358,6 +358,7 @@ class _MockStreamResponse:
         text: str = "",
         json_data: Any = None,
         lines: list[str] | None = None,
+        event_queue: asyncio.Queue[str] | None = None,
         reason_phrase: str = "",
     ):
         self.status_code = status_code
@@ -380,6 +381,7 @@ class _MockStreamResponse:
         self.is_stream_consumed = False
         self._lines = lines if lines is not None else text.splitlines()
         self._cursor = 0
+        self._event_queue = event_queue
 
     async def __aenter__(self):
         return self
@@ -398,9 +400,11 @@ class _MockStreamResponse:
     async def aiter_text(self):
         self.is_stream_consumed = True
         yield self.text
-        if "text/event-stream" in self.headers.get("content-type", "").lower():
-            # SSE connections stay open after the initial batch of fixture events.
-            # The MCP session owns cancellation when its context manager exits.
+        if self._event_queue is not None:
+            # Deliver JSON-RPC responses only after the matching POST arrives.
+            while True:
+                yield await self._event_queue.get()
+        elif "text/event-stream" in self.headers.get("content-type", "").lower():
             await asyncio.Event().wait()
 
     def json(self):
@@ -477,6 +481,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
 
     class FakeAsyncClient:
         legacy_sse_get_count = 0
+        legacy_sse_events: asyncio.Queue[str] | None = None
         requests: list[tuple[str, str]] = []
 
         def __init__(self, *args, **kwargs):
@@ -525,32 +530,37 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                 return _MockStreamResponse(405, text="Method Not Allowed", reason_phrase="Method Not Allowed")
             if url_path.endswith("/legacy-sse") and str(method).upper() == "GET":
                 type(self).legacy_sse_get_count += 1
-                # The first SSE session is the connector probe (initialize + tools/list).
-                # The second is a direct tools/call session (initialize + tools/call).
-                response_lines = [
-                    "event: endpoint",
-                    "data: /legacy-messages?sessionId=abc",
-                    "",
-                    "event: message",
-                    'data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"legacy-mcp","version":"1.0.0"}}}',
-                    "",
-                ]
-                if type(self).legacy_sse_get_count == 1:
-                    response_lines.extend([
-                        'data: {"jsonrpc":"2.0","id":1,"result":{"tools":' + __import__("json").dumps(mock_tools[:1]) + "}}",
-                        "",
-                    ])
-                else:
-                    response_lines.extend([
-                        'data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"LEGACY_OK"}]}}',
-                        "",
-                    ])
+                type(self).legacy_sse_events = asyncio.Queue()
                 return _MockStreamResponse(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    lines=response_lines,
+                    lines=[
+                        "event: endpoint",
+                        "data: /legacy-messages?sessionId=abc",
+                        "",
+                    ],
+                    event_queue=type(self).legacy_sse_events,
                 )
             if "/legacy-messages" in url_path and str(method).upper() == "POST":
+                rpc_method = (json or {}).get("method")
+                rpc_id = (json or {}).get("id")
+                if rpc_id is not None and type(self).legacy_sse_events is not None:
+                    if rpc_method == "initialize":
+                        result = {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "serverInfo": {"name": "legacy-mcp", "version": "1.0.0"},
+                        }
+                    elif rpc_method == "tools/list":
+                        result = {"tools": mock_tools[:1]}
+                    elif rpc_method == "tools/call":
+                        result = {"content": [{"type": "text", "text": "LEGACY_OK"}]}
+                    else:
+                        result = {}
+                    event = {"jsonrpc": "2.0", "id": rpc_id, "result": result}
+                    type(self).legacy_sse_events.put_nowait(
+                        "event: message\\ndata: " + __import__("json").dumps(event) + "\\n\\n"
+                    )
                 return _MockStreamResponse(202, text="")
 
             rpc_method = (json or {}).get("method")
