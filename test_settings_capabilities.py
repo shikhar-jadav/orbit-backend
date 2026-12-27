@@ -1166,6 +1166,11 @@ async def test_chat_stream_interrupt_pause_and_resume_same_loop(isolated_env, mo
 
     from agent import ReActAgent
     test_agent = ReActAgent(provider_manager=manager, tools=[])
+    # This test calls the endpoint function directly instead of entering through
+    # FastAPI dependency/startup wiring, so provide the same initialized runtime
+    # objects that the real application has at request time.
+    monkeypatch.setattr(server, "agent", test_agent)
+    monkeypatch.setattr(server, "provider_manager", manager)
 
     active_interrupts: Dict[str, asyncio.Future] = {}
     active_interrupt_owners: Dict[str, str] = {}
