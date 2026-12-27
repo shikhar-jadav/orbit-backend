@@ -420,14 +420,24 @@ class _MockStreamResponse:
 
 
 def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolated_env, monkeypatch):
-    monkeypatch.setattr(
-        mcp_client.socket,
-        "getaddrinfo",
-        lambda host, port, family=0, type=0, proto=0, flags=0: [
-            (mcp_client.socket.AF_INET, mcp_client.socket.SOCK_STREAM,
-             mcp_client.socket.IPPROTO_TCP, "", ("93.184.216.34", port))
-        ],
-    )
+    # Do not patch socket.getaddrinfo on the shared stdlib socket module:
+    # psycopg uses that same module to reconnect during fixture teardown.
+    # Replace only mcp_client's socket reference with a narrow DNS stub.
+    real_socket = mcp_client.socket
+
+    class FakeMcpSocket:
+        AF_INET = real_socket.AF_INET
+        SOCK_STREAM = real_socket.SOCK_STREAM
+        IPPROTO_TCP = real_socket.IPPROTO_TCP
+
+        @staticmethod
+        def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+            return [
+                (real_socket.AF_INET, real_socket.SOCK_STREAM,
+                 real_socket.IPPROTO_TCP, "", ("93.184.216.34", port))
+            ]
+
+    monkeypatch.setattr(mcp_client, "socket", FakeMcpSocket)
     client_a = TestClient(server.app)
     client_b = TestClient(server.app)
     _signup_user(client_a, "alice@example.com", "Alice")
