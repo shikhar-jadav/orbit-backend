@@ -311,7 +311,7 @@ async def test_agent_executes_mcp_tool_with_auto_refresh(monkeypatch):
             raise RuntimeError("MCP tool call failed with HTTP 401 (Unauthorized)")
         return f"ok:{tool_name}:{args.get('q')}"
 
-    async def fake_refresh(client, token_endpoint, refresh_token, client_id, client_secret=None):
+    async def fake_refresh(client, token_endpoint, refresh_token, client_id, client_secret=None, token_endpoint_auth_method=None, resource=None):
         return {"access_token": "fresh-tok", "refresh_token": "fresh-ref"}
 
     monkeypatch.setattr(mcp_client, "call_mcp_tool", fake_call_mcp)
