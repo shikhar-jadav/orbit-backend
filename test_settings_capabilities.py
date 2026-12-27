@@ -559,7 +559,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                         result = {}
                     event = {"jsonrpc": "2.0", "id": rpc_id, "result": result}
                     type(self).legacy_sse_events.put_nowait(
-                        "event: message\\ndata: " + __import__("json").dumps(event) + "\\n\\n"
+                        "event: message\ndata: " + __import__("json").dumps(event) + "\n\n"
                     )
                 return _MockStreamResponse(202, text="")
 
