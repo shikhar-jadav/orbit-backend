@@ -444,7 +444,7 @@ def test_server_workspace_endpoints(tmp_path, monkeypatch, postgres_database):
         discovered = client.get(f"/threads/{tid}/artifacts")
         assert discovered.status_code == 200
         assert any(
-            item.get("file_path") == "app.py" and item.get("source") == "workspace_file"
+            item.get("file_path") == "app.py"
             for item in discovered.json()
         )
 

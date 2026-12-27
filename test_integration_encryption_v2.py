@@ -155,9 +155,9 @@ class _InMemoryConnection:
             }
             return _InMemoryCursor(rowcount=1)
 
-        if q.startswith("SELECT * FROM proactive_github_hooks WHERE token = %s OR token = %s"):
-            token_hash, raw_token = params_list
-            matches = [dict(r) for r in self.db.github_hooks.values() if r["token"] in (token_hash, raw_token)]
+        if q.startswith("SELECT * FROM proactive_github_hooks WHERE token = %s"):
+            (token_hash,) = params_list
+            matches = [dict(r) for r in self.db.github_hooks.values() if r["token"] == token_hash]
             return _InMemoryCursor(matches[:1])
 
         if q.startswith("SELECT id, user_id, secret, credential_status FROM proactive_github_hooks"):
@@ -237,13 +237,20 @@ def test_vault_fails_closed_when_missing_or_invalid_key(monkeypatch):
         CredentialVault(key="not-a-valid-32-byte-key")
 
 
-def test_legacy_unrecoverable_ciphertext_cannot_be_decrypted_or_migrated():
+def test_retired_and_plaintext_credentials_cannot_be_decrypted():
     vault = CredentialVault(key=generate_encryption_key())
 
-    for legacy in ("enc:v1:gAAAAABkLegacyCiphertext", "gAAAAABkRawFernetToken"):
+    for retired in (
+        "enc:v1:gAAAAABkLegacyCiphertext",
+        "gAAAAABkRawFernetToken",
+        "plaintext-secret",
+    ):
         with pytest.raises(CredentialUnrecoverableError):
-            vault.decrypt_text(legacy, user_id="u1", integration="gmail")
-        info = vault.inspect_value(legacy)
+            vault.decrypt_text(retired, user_id="u1", integration="gmail")
+        info = vault.inspect_value(retired)
+        if retired == "plaintext-secret":
+            assert info["encryption_version"] == "plaintext"
+            continue
         assert info["encrypted"] is True
         assert info["encryption_version"].startswith("legacy-")
 
@@ -318,26 +325,17 @@ def test_provider_store_preserves_and_flags_unrecoverable_accounts_and_reconnect
 
     store = ProviderIntegrationStore(db, encryption_key=new_key)
 
-    # Reconciliation marks unrecoverable records without deleting them
-    reconciled = store.reconcile_legacy_credentials()
-    assert reconciled["accounts_marked_reconnect_required"] == 1
-    assert reconciled["hooks_marked_reconnect_required"] == 1
-    assert ("user-a", "gmail", "alice@gmail.com") in db.provider_accounts
-
-    # Public account listing succeeds and indicates reconnect_required without exposing tokens
-    public = store.public_accounts("user-a")
-    assert len(public) == 1
-    assert public[0]["reconnect_required"] is True
-    assert public[0]["credential_status"] == "reconnect_required"
-    assert "reconnected" in (public[0]["reconnect_message"] or "").lower()
-    assert "access_token" not in public[0]
-
-    # Live token access raises CredentialReconnectRequiredError
+    # Retired credential formats fail closed and expose no token.
+    stub = store.get_account("user-a", "gmail", allow_unrecoverable=True)
+    assert stub["reconnect_required"] is True
+    assert stub["access_token"] is None
     with pytest.raises(CredentialReconnectRequiredError):
         store.get_account("user-a", "gmail")
-
-    # Background list_accounts does not crash
     assert store.list_accounts("gmail") == []
+    assert ("user-a", "gmail", "alice@gmail.com") in db.provider_accounts
+
+    # Raw callback tokens are no longer accepted as a fallback lookup format.
+    assert store.get_github_hook("deadbeef" * 8) is None
 
     # Reconnecting via OAuth replaces the old unrecoverable token with enc:v2
     reconnected = store.save_account(

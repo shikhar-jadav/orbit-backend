@@ -751,9 +751,9 @@ class ProactiveStore:
             row = conn.execute(
                 """
                 SELECT * FROM proactive_routines
-                WHERE (webhook_token = %s OR webhook_token = %s) AND enabled = 1
+                WHERE webhook_token = %s AND enabled = 1
                 """,
-                (token_hash, token),
+                (token_hash,),
             ).fetchone()
             if not row:
                 return None
@@ -782,73 +782,6 @@ class ProactiveStore:
             res["enabled"] = bool(res["enabled"])
             res["require_approval"] = bool(res["require_approval"])
             return res
-
-    def migrate_webhook_credentials(self) -> dict[str, int]:
-        """Hash stored webhook bearer tokens and encrypt legacy plaintext signing secrets."""
-        vault = CredentialVault()
-        if not vault.configured:
-            raise RuntimeError(
-                "Webhook credential migration requires INTEGRATION_ENCRYPTION_KEY."
-            )
-        migrated_tokens = 0
-        migrated_secrets = 0
-        unrecoverable_skipped = 0
-        with self._lock, self._connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, user_id, webhook_token, webhook_secret, credential_status
-                FROM proactive_routines
-                WHERE webhook_token IS NOT NULL OR webhook_secret IS NOT NULL
-                """
-            ).fetchall()
-            for row in rows:
-                updates = []
-                values: list[Any] = []
-                token = row.get("webhook_token")
-                secret = row.get("webhook_secret")
-                if token and not re.fullmatch(r"[0-9a-f]{64}", str(token)):
-                    updates.append("webhook_token = %s")
-                    values.append(hashlib.sha256(str(token).encode("utf-8")).hexdigest())
-                    migrated_tokens += 1
-                if secret:
-                    secret_str = str(secret)
-                    if vault.is_legacy_ciphertext(secret_str):
-                        if row.get("credential_status") != "reconnect_required":
-                            updates.extend([
-                                "credential_status = %s",
-                                "encryption_version = %s",
-                                "encryption_key_version = NULL",
-                            ])
-                            values.extend(["reconnect_required", "legacy-unrecoverable"])
-                        unrecoverable_skipped += 1
-                    elif not vault.is_encrypted_v2(secret_str):
-                        updates.extend([
-                            "webhook_secret = %s",
-                            "encryption_version = %s",
-                            "encryption_key_version = %s",
-                            "credential_status = %s",
-                        ])
-                        values.extend([
-                            vault.encrypt_text(
-                                secret_str,
-                                user_id=str(row.get("user_id") or "global"),
-                                integration=f"webhook:{row['id']}",
-                            ),
-                            "v2",
-                            vault.key_version,
-                            "active",
-                        ])
-                        migrated_secrets += 1
-                if updates:
-                    conn.execute(
-                        f"UPDATE proactive_routines SET {', '.join(updates)}, updated_at = %s WHERE id = %s",
-                        (*values, utc_now_iso(), row["id"]),
-                    )
-        return {
-            "webhook_tokens_hashed": migrated_tokens,
-            "webhook_secrets_encrypted": migrated_secrets,
-            "unrecoverable_skipped": unrecoverable_skipped,
-        }
 
     def list_routines(
         self, user_id: Optional[str] = None, enabled_only: bool = False,

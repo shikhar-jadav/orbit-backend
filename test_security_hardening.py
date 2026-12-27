@@ -58,48 +58,6 @@ def test_custom_connector_credentials_are_encrypted_and_masked(postgres_database
     assert private["advanced"]["oauth_client_secret"] == "private-oauth-secret"
 
 
-def test_legacy_custom_connector_credentials_are_migrated(postgres_database):
-    store = PostgresChatStore(postgres_database)
-    user_id = _make_vault_test_user(store, "user-vault-2")
-    connector = store.create_personal_connector(
-        user_id,
-        name="Legacy MCP",
-        mcp_url="https://legacy.example.test",
-    )
-    with postgres_database.connection() as connection:
-        connection.execute(
-            """
-            UPDATE user_personal_connectors
-            SET headers_json = %s, advanced_json = %s
-            WHERE id = %s AND user_id = %s
-            """,
-            (
-                json.dumps([{"key": "Authorization", "value": "legacy-header-secret"}]),
-                json.dumps({"oauth_client_secret": "legacy-oauth-secret"}),
-                connector["id"],
-                user_id,
-            ),
-        )
-
-    result = store.migrate_legacy_connector_credentials()
-    assert result["personal_connectors_migrated"] == 1
-
-    with postgres_database.connection() as connection:
-        row = connection.execute(
-            "SELECT headers_json, advanced_json FROM user_personal_connectors WHERE id = %s",
-            (connector["id"],),
-        ).fetchone()
-    stored = row["headers_json"] + row["advanced_json"]
-    assert "legacy-header-secret" not in stored
-    assert "legacy-oauth-secret" not in stored
-
-    recovered = store.get_personal_connector(
-        user_id, connector["id"], include_secrets=True
-    )
-    assert recovered["headers"][0]["value"] == "legacy-header-secret"
-    assert recovered["advanced"]["oauth_client_secret"] == "legacy-oauth-secret"
-
-
 def test_marketplace_password_fields_are_encrypted(postgres_database):
     store = PostgresChatStore(postgres_database)
     user_id = _make_vault_test_user(store, "user-vault-3")
@@ -286,31 +244,3 @@ def test_github_webhook_callback_tokens_are_hashed_and_not_listed(postgres_datab
 
     listed = store.list_github_hooks_for_user("github-hook-owner")
     assert listed and "token" not in listed[0] and "secret" not in listed[0]
-
-
-def test_legacy_github_callback_tokens_are_hashed(postgres_database):
-    from credential_vault import generate_encryption_key
-    from proactive_integrations import ProviderIntegrationStore
-
-    store = ProviderIntegrationStore(
-        postgres_database, encryption_key=generate_encryption_key()
-    )
-    store.create_github_hook(
-        token="temporary-callback-token",
-        user_id="legacy-github-owner",
-        repository="owner/repository",
-        routine_id="routine-legacy",
-        hook_id=43,
-        secret="legacy-signing-secret",
-    )
-    with postgres_database.connection() as connection:
-        row = connection.execute(
-            "SELECT id FROM proactive_github_hooks WHERE hook_id = 43"
-        ).fetchone()
-        connection.execute(
-            "UPDATE proactive_github_hooks SET token = %s WHERE id = %s",
-            ("legacy-raw-callback-token", row["id"]),
-        )
-
-    assert store.migrate_github_hook_tokens() == 1
-    assert store.get_github_hook("legacy-raw-callback-token")["hook_id"] == 43

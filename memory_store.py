@@ -46,7 +46,7 @@ class MemoryItem:
 
 
 class MemoryStoreManager:
-    """PostgreSQL-backed memory with a small in-memory fallback and optional Qdrant search."""
+    """PostgreSQL-backed memory with optional Qdrant semantic search."""
 
     def __init__(
         self,
@@ -104,117 +104,28 @@ class MemoryStoreManager:
         return self._qdrant_vector
 
     def _init_postgres(self, database: PostgresDatabase) -> None:
-        """Create Orbit's own memory table and migrate records from previous store tables."""
-        try:
-            self._dedicated_conn = database.connect(autocommit=True, row_factory=dict_row)
-            self._dedicated_conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS orbit_memory_items (
-                    namespace TEXT[] NOT NULL,
-                    key TEXT NOT NULL,
-                    value JSONB NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    PRIMARY KEY (namespace, key)
-                )
-                """
-            )
-            self._dedicated_conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_orbit_memory_items_namespace
-                ON orbit_memory_items USING GIN (namespace)
-                """
-            )
-            self._is_postgres = True
-            self._migrate_previous_store_tables()
-            logger.info("Initialized Orbit's native PostgreSQL memory store.")
-        except Exception as exc:
-            logger.exception("Native PostgreSQL memory initialization failed; using in-memory fallback: %s", exc)
-            if self._dedicated_conn is not None:
-                try:
-                    self._dedicated_conn.close()
-                except Exception:
-                    pass
-                self._dedicated_conn = None
-            self._is_postgres = False
-
-    def _insert_migrated_memory(self, namespace: Tuple[str, ...], key: str, value: Any) -> None:
-        if self._dedicated_conn is None:
-            return
-        now = datetime.now(timezone.utc)
+        """Create Orbit's native memory table and fail startup if PostgreSQL is unavailable."""
+        self._dedicated_conn = database.connect(autocommit=True, row_factory=dict_row)
         self._dedicated_conn.execute(
             """
-            INSERT INTO orbit_memory_items (namespace, key, value, created_at, updated_at)
-            VALUES (%s, %s, %s::jsonb, %s, %s)
-            ON CONFLICT (namespace, key) DO NOTHING
-            """,
-            (list(namespace), str(key), json.dumps(value, ensure_ascii=False, default=str), now, now),
+            CREATE TABLE IF NOT EXISTS orbit_memory_items (
+                namespace TEXT[] NOT NULL,
+                key TEXT NOT NULL,
+                value JSONB NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                PRIMARY KEY (namespace, key)
+            )
+            """
         )
-
-    def _migrate_previous_store_tables(self) -> None:
-        """Copy previous store-table and legacy memory_store rows into Orbit's table."""
-        connection = self._dedicated_conn
-        if connection is None:
-            return
-
-        try:
-            columns = {
-                row["column_name"]
-                for row in connection.execute(
-                    """
-                    SELECT column_name
-                    FROM information_schema.columns
-                    WHERE table_schema = current_schema() AND table_name = 'store'
-                    """
-                ).fetchall()
-            }
-            if {"prefix", "key", "value"}.issubset(columns):
-                rows = connection.execute("SELECT prefix, key, value FROM store").fetchall()
-                for row in rows:
-                    namespace = row.get("prefix") or []
-                    if isinstance(namespace, str):
-                        try:
-                            namespace = json.loads(namespace)
-                        except (TypeError, ValueError):
-                            namespace = [namespace]
-                    value = row.get("value")
-                    if isinstance(value, str):
-                        try:
-                            value = json.loads(value)
-                        except (TypeError, ValueError):
-                            value = {"content": value}
-                    if isinstance(namespace, (list, tuple)) and isinstance(value, (dict, list, str, int, float, bool)):
-                        self._insert_migrated_memory(tuple(str(part) for part in namespace), str(row["key"]), value)
-        except Exception as exc:
-            logger.warning("Previous store table migration skipped: %s", exc)
-
-        try:
-            legacy_columns = {
-                row["column_name"]
-                for row in connection.execute(
-                    """
-                    SELECT column_name
-                    FROM information_schema.columns
-                    WHERE table_schema = current_schema() AND table_name = 'memory_store'
-                    """
-                ).fetchall()
-            }
-            if {"namespace", "key", "value"}.issubset(legacy_columns):
-                rows = connection.execute("SELECT namespace, key, value FROM memory_store").fetchall()
-                for row in rows:
-                    try:
-                        namespace = row["namespace"]
-                        if isinstance(namespace, str):
-                            namespace = json.loads(namespace)
-                        value = row["value"]
-                        if isinstance(value, str):
-                            value = json.loads(value)
-                        if isinstance(namespace, (list, tuple)) and isinstance(value, dict):
-                            self._insert_migrated_memory(tuple(str(part) for part in namespace), str(row["key"]), value)
-                    except Exception:
-                        continue
-        except Exception as exc:
-            logger.debug("Legacy memory_store migration skipped: %s", exc)
+        self._dedicated_conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_orbit_memory_items_namespace
+            ON orbit_memory_items USING GIN (namespace)
+            """
+        )
+        self._is_postgres = True
+        logger.info("Initialized Orbit's native PostgreSQL memory store.")
 
     def close(self) -> None:
         if self._dedicated_conn is not None:

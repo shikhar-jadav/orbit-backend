@@ -1052,48 +1052,6 @@ def test_custom_webhook_credentials_are_protected_at_rest(test_client, auth_head
     assert accepted.json()["status"] == "accepted"
 
 
-def test_legacy_webhook_credentials_are_migrated(postgres_database):
-    from credential_vault import CredentialVault
-
-    store = ProactiveStore(postgres_database)
-    routine = store.create_routine(
-        user_id="legacy-webhook-user",
-        name="Legacy webhook",
-        action_prompt="Process alert",
-        trigger_type="webhook",
-        webhook_token="legacy-webhook-token",
-        webhook_secret="legacy-webhook-secret",
-    )
-
-    with postgres_database.connection() as connection:
-        connection.execute(
-            """
-            UPDATE proactive_routines
-            SET webhook_token = %s, webhook_secret = %s
-            WHERE id = %s
-            """,
-            ("legacy-raw-token", "legacy-raw-secret", routine["id"]),
-        )
-
-    migrated = store.migrate_webhook_credentials()
-    assert migrated["webhook_tokens_hashed"] >= 1
-    assert migrated["webhook_secrets_encrypted"] >= 1
-    with postgres_database.connection() as connection:
-        row = connection.execute(
-            "SELECT webhook_token, webhook_secret FROM proactive_routines WHERE id = %s",
-            (routine["id"],),
-        ).fetchone()
-    assert row["webhook_token"] != "legacy-raw-token"
-    assert row["webhook_secret"] != "legacy-raw-secret"
-    assert CredentialVault().decrypt_text(
-        row["webhook_secret"],
-        user_id="legacy-webhook-user",
-        integration=f"webhook:{routine['id']}",
-    ) == "legacy-raw-secret"
-    assert store.get_routine_by_webhook("legacy-raw-token")["webhook_secret"] == "legacy-raw-secret"
-
-
-
 def test_durable_approval_after_restart_is_interrupted_and_not_resumed(test_client, auth_headers, monkeypatch):
     headers, user_id = auth_headers
     monkeypatch.setenv("INTEGRATION_ENCRYPTION_KEY", generate_encryption_key())

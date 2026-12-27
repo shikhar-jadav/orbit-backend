@@ -57,6 +57,8 @@ The server applies SQL migrations at startup. Use a disposable local/test databa
 - Configure Redis and QStash only when those services are provisioned. Their absence disables the corresponding distributed cache/durable dispatch capabilities; it should not be mistaken for a configured queue.
 - Set `COOKIE_SECURE=true` and an appropriate `COOKIE_SAMESITE` value when serving over HTTPS.
 - Keep all API keys, OAuth client secrets, webhook signing secrets, and database credentials in the deployment provider's secret environment-variable store. Never commit them.
+- The credential vault accepts only the current `enc:v2` format. Retired plaintext/legacy credential records are not migrated; reconnect affected provider accounts and recreate webhook or connector credentials before upgrading.
+- New accounts do not inherit unowned conversations, global settings, or system-installed skills. Export any data you need before moving to this account-scoped model.
 
 ### Provider event setup
 

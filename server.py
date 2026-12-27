@@ -543,35 +543,6 @@ def _initialize_application_state() -> None:
                 )
         except Exception as approval_recovery_error:
             print(f"[SECURITY] Could not reconcile pending approvals: {approval_recovery_error}", flush=True)
-        try:
-            reconciled = provider_integration_store.reconcile_legacy_credentials()
-            if (
-                reconciled.get("accounts_marked_reconnect_required")
-                or reconciled.get("hooks_marked_reconnect_required")
-            ):
-                print(f"[SECURITY] Reconciled unrecoverable integration credentials: {reconciled}", flush=True)
-        except Exception as reconcile_error:
-            print(f"[SECURITY] Integration credential reconciliation incomplete: {reconcile_error}", flush=True)
-        try:
-            migrated = chat_store.migrate_legacy_connector_credentials()
-            print(f"[SECURITY] Credential migration complete: {migrated}", flush=True)
-        except Exception as migration_error:
-            # Keep the API available, but encrypted-credential reads fail closed.
-            print(f"[SECURITY] Credential migration incomplete: {migration_error}", flush=True)
-        try:
-            webhook_migrated = proactive_store.migrate_webhook_credentials()
-            print(f"[SECURITY] Webhook credential migration complete: {webhook_migrated}", flush=True)
-        except Exception as migration_error:
-            print(f"[SECURITY] Webhook credential migration incomplete: {migration_error}", flush=True)
-        try:
-            github_hook_tokens_migrated = provider_integration_store.migrate_github_hook_tokens()
-            if github_hook_tokens_migrated:
-                print(
-                    f"[SECURITY] Hashed {github_hook_tokens_migrated} legacy GitHub webhook callback tokens.",
-                    flush=True,
-                )
-        except Exception as migration_error:
-            print(f"[SECURITY] GitHub webhook token migration incomplete: {migration_error}", flush=True)
         proactive_engine = ProactiveEngine(
             store=proactive_store,
             agent=agent,
@@ -6434,7 +6405,7 @@ async def list_thread_artifacts(
     thread_id: str,
     current_user: Dict[str, Any] = Depends(require_user),
 ):
-    """List workspace-discovered files and legacy saved artifacts for a thread."""
+    """List files discovered in the thread workspace."""
     _require_owned_thread(thread_id, current_user)
     workspace_artifacts = [
         {
@@ -6443,15 +6414,10 @@ async def list_thread_artifacts(
                 for key, value in artifact.items()
                 if key not in {"file_identity", "source_signature", "modified_ns"}
             },
-            "source": "workspace_file",
         }
         for artifact in list_workspace_artifacts(_workspace_id_for_thread(thread_id, current_user))
     ]
-    legacy_artifacts = [
-        {**artifact, "source": "legacy"}
-        for artifact in chat_store.list_artifacts(thread_id)
-    ]
-    return workspace_artifacts + legacy_artifacts
+    return workspace_artifacts
 
 
 @app.post("/threads/{thread_id}/artifacts")
@@ -7950,8 +7916,6 @@ async def auth_signup(payload: SignupRequest, request: Request, response: Respon
 
     recovery_codes = auth.generate_recovery_codes(8)
     recovery_hashes = [auth.hash_recovery_code(c) for c in recovery_codes]
-    legacy_skills = sorted(marketplace.get_installed_skill_ids())
-
     try:
         user, is_first_admin = chat_store.create_user(
             email=email,
@@ -7959,7 +7923,6 @@ async def auth_signup(payload: SignupRequest, request: Request, response: Respon
             password_hash=pw_hash,
             avatar_color=avatar_color,
             recovery_code_hashes=recovery_hashes,
-            initial_installed_skills=legacy_skills or None,
         )
     except UniqueViolation:
         raise HTTPException(status_code=409, detail="An account with that email already exists.")
@@ -7970,7 +7933,6 @@ async def auth_signup(payload: SignupRequest, request: Request, response: Respon
         "user": user_with_session,
         "recovery_codes": recovery_codes,
         "is_first_admin": is_first_admin,
-        "claimed_legacy_data": is_first_admin,
         "unused_recovery_codes": len(recovery_codes),
     }
 

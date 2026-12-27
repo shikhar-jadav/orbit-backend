@@ -100,12 +100,11 @@ def test_login_gate_rejects_unauthenticated_requests(isolated_env):
     assert stream_res.status_code == 401
 
 
-def test_first_user_becomes_admin_and_claims_legacy_data(isolated_env):
+def test_first_user_becomes_admin_without_claiming_unowned_data(isolated_env):
     store, _, _ = isolated_env
 
-    # Pre-seed unowned legacy thread and global settings before any user exists
-    legacy_thread = store.create_thread(title="Legacy Conversation")
-    store.add_message(legacy_thread["thread_id"], "user", "Old message")
+    # Unowned data must not be silently assigned to the first account.
+    store.create_thread(title="Unowned Conversation")
     store.save_settings("gpt-4o", 1)
 
     client1 = TestClient(server.app)
@@ -121,16 +120,15 @@ def test_first_user_becomes_admin_and_claims_legacy_data(isolated_env):
     assert res1.status_code == 200
     data1 = res1.json()
     assert data1["is_first_admin"] is True
-    assert data1["claimed_legacy_data"] is True
+    assert "claimed_legacy_data" not in data1
     assert data1["user"]["role"] == "admin"
     assert data1["user"]["email"] == "admin@example.com"
     assert len(data1["recovery_codes"]) == 8
     assert "orbit_session" in client1.cookies
 
-    # Claimed legacy thread and settings appear in first user's account
-    threads1 = client1.get("/threads").json()
-    assert any(t["thread_id"] == legacy_thread["thread_id"] for t in threads1)
-    assert client1.get("/settings").json() == {"model": "gpt-4o", "provider_index": 1}
+    # Unowned conversations and global settings remain outside user accounts.
+    assert client1.get("/threads").json() == []
+    assert client1.get("/settings").json() == {"model": None, "provider_index": None}
 
     # Second registered user becomes 'member' and gets an isolated empty workspace
     client2 = TestClient(server.app)

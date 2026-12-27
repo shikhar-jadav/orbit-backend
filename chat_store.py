@@ -1788,9 +1788,8 @@ class PostgresChatStore:
         password_hash: str,
         avatar_color: str = "#673ab7",
         recovery_code_hashes: Optional[list[str]] = None,
-        initial_installed_skills: Optional[list[str]] = None,
     ) -> tuple[dict[str, Any], bool]:
-        """Creates a user account. First account becomes admin and claims legacy data."""
+        """Create a user account, promoting the first account to administrator."""
         now = _utc_now()
         user_id = f"usr-{uuid4().hex[:16]}"
         with self._connection() as connection:
@@ -1830,33 +1829,6 @@ class PostgresChatStore:
                     """,
                     [(user_id, code_hash, now) for code_hash in recovery_code_hashes],
                 )
-            if is_first_admin:
-                # Claim legacy threads & seed per-user settings from global defaults
-                connection.execute(
-                    "UPDATE threads SET user_id = %s WHERE user_id IS NULL",
-                    (user_id,),
-                )
-                global_settings = connection.execute(
-                    "SELECT key, value FROM app_settings"
-                ).fetchall()
-                if global_settings:
-                    connection.cursor().executemany(
-                        """
-                        INSERT INTO user_settings (user_id, key, value)
-                        VALUES (%s, %s, %s)
-                        ON CONFLICT (user_id, key) DO NOTHING
-                        """,
-                        [(user_id, r["key"], r["value"]) for r in global_settings],
-                    )
-                if initial_installed_skills:
-                    connection.execute(
-                        """
-                        INSERT INTO user_settings (user_id, key, value)
-                        VALUES (%s, 'marketplace_installed_skills', %s)
-                        ON CONFLICT (user_id, key) DO NOTHING
-                        """,
-                        (user_id, json.dumps(sorted(set(initial_installed_skills)))),
-                    )
             row = connection.execute(
                 "SELECT * FROM users WHERE user_id = %s", (user_id,)
             ).fetchone()
@@ -2828,137 +2800,6 @@ class PostgresChatStore:
                 (connector_id, user_id),
             )
         return cursor.rowcount > 0
-
-    def migrate_legacy_connector_credentials(self) -> dict[str, int]:
-        """Encrypt pre-vault custom connector and marketplace secrets in place."""
-        vault = self.credential_vault
-        if not vault.configured:
-            raise RuntimeError(
-                "Credential migration requires INTEGRATION_ENCRYPTION_KEY."
-            )
-
-        personal_count = 0
-        marketplace_count = 0
-        unrecoverable_skipped = 0
-        with self._connection() as connection:
-            personal_rows = connection.execute(
-                "SELECT id, user_id, headers_json, advanced_json, credential_status FROM user_personal_connectors"
-            ).fetchall()
-            for row in personal_rows:
-                headers = json.loads(row["headers_json"] or "[]")
-                advanced = json.loads(row["advanced_json"] or "{}")
-                has_legacy_cipher = any(
-                    isinstance(h, dict) and vault.is_legacy_ciphertext(str(h.get("value", "")))
-                    for h in (headers if isinstance(headers, list) else [])
-                )
-                if not has_legacy_cipher:
-                    try:
-                        vault.decrypt_secret_fields(
-                            advanced,
-                            user_id=str(row["user_id"]),
-                            integration=f"personal_connector:{row['id']}",
-                        )
-                    except CredentialUnrecoverableError:
-                        has_legacy_cipher = True
-                if has_legacy_cipher:
-                    if row.get("credential_status") != "reconnect_required":
-                        connection.execute(
-                            """
-                            UPDATE user_personal_connectors
-                            SET credential_status = 'reconnect_required',
-                                encryption_version = 'legacy-unrecoverable',
-                                encryption_key_version = NULL
-                            WHERE id = %s AND user_id = %s
-                            """,
-                            (row["id"], row["user_id"]),
-                        )
-                    unrecoverable_skipped += 1
-                    continue
-
-                integration_ctx = f"personal_connector:{row['id']}"
-                encrypted_headers = vault.encrypt_headers(
-                    headers, user_id=str(row["user_id"]), integration=integration_ctx
-                )
-                encrypted_advanced = vault.encrypt_secret_fields(
-                    advanced, user_id=str(row["user_id"]), integration=integration_ctx
-                )
-                if encrypted_headers != headers or encrypted_advanced != advanced:
-                    connection.execute(
-                        """
-                        UPDATE user_personal_connectors
-                        SET headers_json = %s, advanced_json = %s,
-                            encryption_version = 'v2', encryption_key_version = %s,
-                            credential_status = 'active', updated_at = %s
-                        WHERE id = %s AND user_id = %s
-                        """,
-                        (
-                            json.dumps(encrypted_headers, ensure_ascii=False),
-                            json.dumps(encrypted_advanced, ensure_ascii=False),
-                            vault.key_version,
-                            _utc_now(),
-                            row["id"],
-                            row["user_id"],
-                        ),
-                    )
-                    personal_count += 1
-
-            from marketplace import AVAILABLE_CONNECTORS
-
-            catalog = {item["id"]: item for item in AVAILABLE_CONNECTORS}
-            setting_rows = connection.execute(
-                """
-                SELECT user_id, key, value FROM user_settings
-                WHERE key LIKE 'connector_%_config'
-                """
-            ).fetchall()
-            for row in setting_rows:
-                setting_key = str(row["key"])
-                connector_id = setting_key[len("connector_"):-len("_config")]
-                connector = catalog.get(connector_id)
-                if not connector:
-                    continue
-                try:
-                    config = json.loads(row["value"] or "{}")
-                except (TypeError, ValueError):
-                    continue
-                changed = False
-                for field in connector.get("configFields", []):
-                    if field.get("type") != "password":
-                        continue
-                    key = field.get("key")
-                    value = config.get(key) if key else None
-                    if value:
-                        str_val = str(value)
-                        if vault.is_legacy_ciphertext(str_val):
-                            unrecoverable_skipped += 1
-                            continue
-                        encrypted = vault.encrypt_text(
-                            str_val,
-                            user_id=str(row["user_id"]),
-                            integration=f"marketplace_connector:{connector_id}",
-                        )
-                        if encrypted != value:
-                            config[key] = encrypted
-                            changed = True
-                if changed:
-                    connection.execute(
-                        """
-                        UPDATE user_settings SET value = %s
-                        WHERE user_id = %s AND key = %s
-                        """,
-                        (
-                            json.dumps(config, ensure_ascii=False),
-                            row["user_id"],
-                            setting_key,
-                        ),
-                    )
-                    marketplace_count += 1
-
-        return {
-            "personal_connectors_migrated": personal_count,
-            "marketplace_connectors_migrated": marketplace_count,
-            "unrecoverable_skipped": unrecoverable_skipped,
-        }
 
     # --------------------------------------------------------------------------
     # Trust Engine: Approvals & Immutable Audit Logging

@@ -946,35 +946,41 @@ async def run_code(
             "stderr": "No code or workspace file was provided.",
         }
 
+    sandbox_python = sys._base_executable
     cmd_args = list(args or [])
     try:
         candidate = ws_dir / clean_target
         if clean_target.endswith(".py") or candidate.is_file():
             safe_file = resolve_safe_path(clean_target, thread_id)
             relative = safe_file.relative_to(ws_dir).as_posix()
-            inner_command = [sys.executable, f"/workspace/{relative}", *cmd_args]
+            inner_command = [sandbox_python, f"/workspace/{relative}", *cmd_args]
         else:
             try:
                 tokens = shlex.split(clean_target)
             except ValueError as exc:
                 raise ValueError(f"Invalid command syntax: {exc}") from exc
 
-            if tokens and tokens[0] in {"python", "python3", Path(sys.executable).name}:
+            if tokens and tokens[0] in {
+                "python",
+                "python3",
+                Path(sys.executable).name,
+                Path(sandbox_python).name,
+            }:
                 if len(tokens) < 2:
                     raise ValueError("Provide a Python file or Python code after the interpreter.")
                 if tokens[1] == "-c":
                     if len(tokens) < 3:
                         raise ValueError("python -c requires a code string.")
-                    inner_command = [sys.executable, "-c", tokens[2], *tokens[3:], *cmd_args]
+                    inner_command = [sandbox_python, "-c", tokens[2], *tokens[3:], *cmd_args]
                 else:
                     script = resolve_safe_path(tokens[1], thread_id)
                     if not script.is_file():
                         raise ValueError("The requested Python script does not exist in this workspace.")
                     relative = script.relative_to(ws_dir).as_posix()
-                    inner_command = [sys.executable, f"/workspace/{relative}", *tokens[2:], *cmd_args]
+                    inner_command = [sandbox_python, f"/workspace/{relative}", *tokens[2:], *cmd_args]
             else:
                 # The agent's "command" input is Python source, never a shell command.
-                inner_command = [sys.executable, "-c", clean_target]
+                inner_command = [sandbox_python, "-c", clean_target]
 
         sandbox_command = [
             sandbox,

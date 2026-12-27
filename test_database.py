@@ -10,6 +10,20 @@ import psycopg
 from psycopg import sql
 
 from database import PostgresDatabase, _split_sql_statements
+from memory_store import MemoryStoreManager
+
+
+def test_memory_store_does_not_fall_back_when_postgres_initialization_fails():
+    class UnavailableDatabase:
+        def connect(self, **_kwargs):
+            raise ConnectionError("PostgreSQL is unavailable")
+
+    try:
+        MemoryStoreManager(database=UnavailableDatabase())
+    except ConnectionError as error:
+        assert str(error) == "PostgreSQL is unavailable"
+    else:
+        raise AssertionError("Memory store silently fell back to volatile storage.")
 
 
 class IsolatedPostgresDatabase:

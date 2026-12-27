@@ -3,7 +3,7 @@
 Uses AES-256-GCM with per-(user_id, integration) HKDF-SHA256 subkeys and
 associated authenticated data (AAD). Encrypted values carry a versioned
 envelope (`enc:v2:<key_version>:<payload>`) so key rotation and unrecoverable
-legacy ciphertext detection work cleanly without touching secrets.
+retired ciphertext rejection without exposing stored secrets.
 """
 from __future__ import annotations
 
@@ -285,9 +285,10 @@ class CredentialVault:
                 "Reconnect this integration to re-encrypt it."
             )
         if not value.startswith(ENCRYPTED_V2_PREFIX):
-            # Legacy unencrypted value when a valid key is configured: callers
-            # migrating legacy plaintext records can re-encrypt them.
-            return value
+            raise CredentialUnrecoverableError(
+                "Stored credential is not encrypted with the current format. "
+                "Reconnect this integration."
+            )
 
         ver, raw_payload = self.parse_v2_envelope(value)
         master_key = self._keys.get(ver)

@@ -480,9 +480,9 @@ class ProviderIntegrationStore:
             row = conn.execute(
                 """
                 SELECT * FROM proactive_github_hooks
-                WHERE token = %s OR token = %s
+                WHERE token = %s
                 """,
-                (token_hash, token),
+                (token_hash,),
             ).fetchone()
         if not row:
             return None
@@ -545,117 +545,6 @@ class ProviderIntegrationStore:
             {key: value for key, value in dict(row).items() if key not in {"token", "secret"}}
             for row in rows
         ]
-
-    def migrate_github_hook_tokens(self) -> int:
-        """Hash legacy raw GitHub webhook callback tokens at rest."""
-        migrated = 0
-        with self._lock, self._connection() as conn:
-            rows = conn.execute(
-                "SELECT id, token FROM proactive_github_hooks"
-            ).fetchall()
-            for row in rows:
-                token = str(row["token"] or "")
-                if token and not re.fullmatch(r"[0-9a-f]{64}", token):
-                    conn.execute(
-                        "UPDATE proactive_github_hooks SET token = %s WHERE id = %s",
-                        (hashlib.sha256(token.encode("utf-8")).hexdigest(), row["id"]),
-                    )
-                    migrated += 1
-        return migrated
-
-    def reconcile_legacy_credentials(self) -> dict[str, int]:
-        """Detect undecryptable provider/hook credentials and mark reconnect_required.
-
-        Never deletes rows or marks unrecoverable ciphertext as migrated.
-        """
-        accounts_marked = 0
-        hooks_marked = 0
-        with self._lock, self._connection() as conn:
-            account_rows = conn.execute(
-                """
-                SELECT id, user_id, provider, provider_account_id, access_token, refresh_token,
-                       credential_status
-                FROM proactive_provider_accounts
-                """
-            ).fetchall()
-            for row in account_rows:
-                if row.get("credential_status") == "reconnect_required":
-                    continue
-                user_id = str(row["user_id"])
-                provider = str(row["provider"])
-                try:
-                    if self._vault.configured:
-                        self._vault.decrypt_text(
-                            row["access_token"], user_id=user_id, integration=provider
-                        )
-                        if row.get("refresh_token"):
-                            self._vault.decrypt_text(
-                                row["refresh_token"], user_id=user_id, integration=provider
-                            )
-                        continue
-                    elif not self._vault.is_legacy_ciphertext(row.get("access_token") or ""):
-                        continue
-                except CredentialUnrecoverableError:
-                    pass
-
-                if self._vault.configured or self._vault.is_legacy_ciphertext(
-                    row.get("access_token") or ""
-                ):
-                    reason = RECONNECT_MESSAGE_TEMPLATE.format(provider=provider.title())
-                    conn.execute(
-                        """
-                        UPDATE proactive_provider_accounts
-                        SET credential_status = 'reconnect_required',
-                            encryption_version = 'legacy-unrecoverable',
-                            encryption_key_version = NULL,
-                            credential_error = %s
-                        WHERE id = %s
-                        """,
-                        (reason, row["id"]),
-                    )
-                    accounts_marked += 1
-
-            hook_rows = conn.execute(
-                """
-                SELECT id, user_id, secret, credential_status
-                FROM proactive_github_hooks
-                """
-            ).fetchall()
-            for row in hook_rows:
-                if row.get("credential_status") == "reconnect_required":
-                    continue
-                try:
-                    if self._vault.configured:
-                        self._vault.decrypt_text(
-                            row["secret"],
-                            user_id=str(row["user_id"]),
-                            integration="github_webhook",
-                        )
-                        continue
-                    elif not self._vault.is_legacy_ciphertext(row.get("secret") or ""):
-                        continue
-                except CredentialUnrecoverableError:
-                    pass
-
-                if self._vault.configured or self._vault.is_legacy_ciphertext(
-                    row.get("secret") or ""
-                ):
-                    conn.execute(
-                        """
-                        UPDATE proactive_github_hooks
-                        SET credential_status = 'reconnect_required',
-                            encryption_version = 'legacy-unrecoverable',
-                            encryption_key_version = NULL
-                        WHERE id = %s
-                        """,
-                        (row["id"],),
-                    )
-                    hooks_marked += 1
-
-        return {
-            "accounts_marked_reconnect_required": accounts_marked,
-            "hooks_marked_reconnect_required": hooks_marked,
-        }
 
     def rotate_credentials(self) -> dict[str, int]:
         """Re-encrypt active credentials encrypted under a previous key version."""
