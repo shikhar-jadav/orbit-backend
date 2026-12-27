@@ -398,6 +398,10 @@ class _MockStreamResponse:
     async def aiter_text(self):
         self.is_stream_consumed = True
         yield self.text
+        if "text/event-stream" in self.headers.get("content-type", "").lower():
+            # SSE connections stay open after the initial batch of fixture events.
+            # The MCP session owns cancellation when its context manager exits.
+            await asyncio.Event().wait()
 
     def json(self):
         return json.loads(self.text)
