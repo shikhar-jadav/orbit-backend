@@ -74,6 +74,9 @@ jobs:
             test_settings_capabilities.py::test_personal_mcp_connectors_probe_connect_permissions_and_isolation
           python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
             test_settings_capabilities.py::test_chat_stream_interrupt_pause_and_resume_same_loop
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            test_settings_capabilities.py::test_mcp_oauth_discovery_and_authentication \
+            test_settings_capabilities.py::test_mcp_oauth_token_auto_refresh_on_401
 
       - name: Run the complete Orbit application test suite
         env:
