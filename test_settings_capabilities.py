@@ -458,6 +458,8 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
     ]
 
     class FakeAsyncClient:
+        legacy_sse_get_count = 0
+
         def __init__(self, *args, **kwargs):
             self.captured_headers: list[dict[str, str]] = []
 
@@ -500,20 +502,30 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
             if url.endswith("/legacy-sse") and method == "POST":
                 return _MockStreamResponse(405, text="Method Not Allowed", reason_phrase="Method Not Allowed")
             if url.endswith("/legacy-sse") and method == "GET":
+                type(self).legacy_sse_get_count += 1
+                # The first SSE session is the connector probe (initialize + tools/list).
+                # The second is a direct tools/call session (initialize + tools/call).
+                response_lines = [
+                    "event: endpoint",
+                    "data: /legacy-messages?sessionId=abc",
+                    "",
+                    'data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"legacy-mcp","version":"1.0.0"}}}',
+                    "",
+                ]
+                if type(self).legacy_sse_get_count == 1:
+                    response_lines.extend([
+                        'data: {"jsonrpc":"2.0","id":1,"result":{"tools":' + __import__("json").dumps(mock_tools[:1]) + "}}",
+                        "",
+                    ])
+                else:
+                    response_lines.extend([
+                        'data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"LEGACY_OK"}]}}',
+                        "",
+                    ])
                 return _MockStreamResponse(
                     200,
                     headers={"content-type": "text/event-stream"},
-                    lines=[
-                        "event: endpoint",
-                        "data: /legacy-messages?sessionId=abc",
-                        "",
-                        'data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"legacy-mcp","version":"1.0.0"}}}',
-                        "",
-                        'data: {"jsonrpc":"2.0","id":1,"result":{"tools":' + __import__("json").dumps(mock_tools[:1]) + "}}",
-                        "",
-                        'data: {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"LEGACY_OK"}]}}',
-                        "",
-                    ],
+                    lines=response_lines,
                 )
             if "/legacy-messages" in url and method == "POST":
                 return _MockStreamResponse(202, text="")
