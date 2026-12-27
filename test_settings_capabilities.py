@@ -647,7 +647,6 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
     assert len(sse_probe.json()["tools"]) == 1
 
     # Verify real call_mcp_tool works on both Streamable HTTP and Legacy SSE
-    import asyncio
     stream_call = asyncio.run(
         mcp_client.call_mcp_tool(
             "https://docs.langchain.com/mcp", "search_docs", {"query": "interrupts"}
