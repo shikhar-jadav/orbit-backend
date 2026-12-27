@@ -469,6 +469,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
 
     class FakeAsyncClient:
         legacy_sse_get_count = 0
+        requests: list[tuple[str, str]] = []
 
         def __init__(self, *args, **kwargs):
             self.captured_headers: list[dict[str, str]] = []
@@ -506,13 +507,15 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
 
         def stream(self, method, url, headers=None, json=None):
             url = str(url)
+            type(self).requests.append((str(method).upper(), url))
+            url_path = url.split("?", 1)[0].rstrip("/")
             if headers:
                 self.captured_headers.append(dict(headers))
             if url.endswith("/bad"):
                 return _MockStreamResponse(404, text="Not Found", reason_phrase="Not Found")
-            if url.endswith("/legacy-sse") and method == "POST":
+            if url_path.endswith("/legacy-sse") and str(method).upper() == "POST":
                 return _MockStreamResponse(405, text="Method Not Allowed", reason_phrase="Method Not Allowed")
-            if url.endswith("/legacy-sse") and method == "GET":
+            if url_path.endswith("/legacy-sse") and str(method).upper() == "GET":
                 type(self).legacy_sse_get_count += 1
                 # The first SSE session is the connector probe (initialize + tools/list).
                 # The second is a direct tools/call session (initialize + tools/call).
@@ -520,6 +523,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                     "event: endpoint",
                     "data: /legacy-messages?sessionId=abc",
                     "",
+                    "event: message",
                     'data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"legacy-mcp","version":"1.0.0"}}}',
                     "",
                 ]
@@ -538,7 +542,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                     headers={"content-type": "text/event-stream"},
                     lines=response_lines,
                 )
-            if "/legacy-messages" in url and method == "POST":
+            if "/legacy-messages" in url_path and str(method).upper() == "POST":
                 return _MockStreamResponse(202, text="")
 
             rpc_method = (json or {}).get("method")
@@ -576,12 +580,14 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
 
         async def post(self, url, headers=None, json=None):
             url = str(url)
+            type(self).requests.append(("POST", url))
             if url.endswith("/bad"):
                 return _MockStreamResponse(404, text="Not Found", reason_phrase="Not Found")
             return _MockStreamResponse(202, text="")
 
         async def get(self, url, headers=None, timeout=None):
             url = str(url)
+            type(self).requests.append(("GET", url))
             return _MockStreamResponse(404, text="Not found")
 
     monkeypatch.setattr(mcp_client.httpx, "AsyncClient", FakeAsyncClient)
@@ -615,7 +621,11 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
         json={"mcp_url": "https://mcp.example.com/legacy-sse"},
     )
     assert sse_probe.status_code == 200
-    assert sse_probe.json()["reachable"] is True, json.dumps(sse_probe.json(), sort_keys=True)
+    assert sse_probe.json()["reachable"] is True, (
+        f"probe={json.dumps(sse_probe.json(), sort_keys=True)}; "
+        f"mock_requests={FakeAsyncClient.requests!r}; "
+        f"legacy_sse_get_count={FakeAsyncClient.legacy_sse_get_count}"
+    )
     assert len(sse_probe.json()["tools"]) == 1
 
     # Verify real call_mcp_tool works on both Streamable HTTP and Legacy SSE
