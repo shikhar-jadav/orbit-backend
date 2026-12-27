@@ -20,6 +20,7 @@ import marketplace  # noqa: E402
 import mcp_client  # noqa: E402
 import mcp_tool_search  # noqa: E402
 import server  # noqa: E402
+from chat_store import PostgresChatStore  # noqa: E402
 from agent import _execute_mcp_tool_with_auto_refresh  # noqa: E402
 
 
@@ -122,12 +123,27 @@ def test_oauth_state_is_random_encrypted_owner_bound_and_single_use(postgres_dat
     assert server._consume_mcp_oauth_session(state) is None
 
 
-def test_marketplace_e2e_lifecycle_and_user_isolation(monkeypatch):
-    store = _InMemoryConnectorChatStore()
+def test_marketplace_e2e_lifecycle_and_user_isolation(postgres_database, monkeypatch):
+    # OAuth start/callback now uses encrypted, durable one-time state sessions.
+    # Use the real PostgreSQL store here rather than the lightweight connector
+    # double so this marketplace lifecycle exercises the production persistence path.
+    store = PostgresChatStore(postgres_database)
     monkeypatch.setattr(server, "chat_store", store)
     monkeypatch.setattr(server, "provider_integration_store", None)
 
-    current_user_box = {"user": {"user_id": "user-a", "email": "a@orbit.test"}}
+    user_a, _ = store.create_user(
+        email="a@orbit.test", display_name="User A", password_hash="fakehash"
+    )
+    user_b, _ = store.create_user(
+        email="b@orbit.test", display_name="User B", password_hash="fakehash"
+    )
+    user_c, _ = store.create_user(
+        email="c@orbit.test", display_name="User C", password_hash="fakehash"
+    )
+    user_a_id = user_a["user_id"]
+    user_b_id = user_b["user_id"]
+    user_c_id = user_c["user_id"]
+    current_user_box = {"user": {"user_id": user_a_id, "email": "a@orbit.test"}}
     server.app.dependency_overrides[server.require_user] = lambda: current_user_box["user"]
 
     # Mock remote MCP + OAuth server
@@ -246,7 +262,7 @@ def test_marketplace_e2e_lifecycle_and_user_isolation(monkeypatch):
             }
 
         monkeypatch.setattr(mcp_client, "connect_and_list_mcp_tools", failed_probe)
-        current_user_box["user"] = {"user_id": "user-c", "email": "c@orbit.test"}
+        current_user_box["user"] = {"user_id": user_c_id, "email": "c@orbit.test"}
         timeout_res = client.post("/api/marketplace/connectors/notion/toggle", json={"enabled": True})
         assert timeout_res.status_code == 200
         assert timeout_res.json()["is_connected"] is False
@@ -263,16 +279,16 @@ def test_marketplace_e2e_lifecycle_and_user_isolation(monkeypatch):
             }
 
         monkeypatch.setattr(mcp_client, "connect_and_list_mcp_tools", auth_probe)
-        current_user_box["user"] = {"user_id": "user-b", "email": "b@orbit.test"}
+        current_user_box["user"] = {"user_id": user_b_id, "email": "b@orbit.test"}
         res_b_disc = client.post(f"/api/settings/personal-connectors/{pid}/disconnect")
         assert res_b_disc.status_code == 404
 
         # 8. Switch back to User A and disconnect via marketplace toggle -> signs out, revokes token & clears headers
-        current_user_box["user"] = {"user_id": "user-a", "email": "a@orbit.test"}
+        current_user_box["user"] = {"user_id": user_a_id, "email": "a@orbit.test"}
         res_a_disc = client.post("/api/marketplace/connectors/notion/toggle", json={"enabled": False})
         assert res_a_disc.status_code == 200
         assert res_a_disc.json()["is_connected"] is False
-        pc_after = store.get_personal_connector("user-a", pid)
+        pc_after = store.get_personal_connector(user_a_id, pid)
         assert pc_after is not None
         assert pc_after["is_connected"] is False
         assert pc_after["headers"] == []
