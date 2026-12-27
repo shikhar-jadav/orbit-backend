@@ -507,11 +507,11 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                         "event: endpoint",
                         "data: /legacy-messages?sessionId=abc",
                         "",
-                        'data: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"legacy-mcp"}}}',
+                        'data: {"jsonrpc":"2.0","id":0,"result":{"serverInfo":{"name":"legacy-mcp"}}}',
                         "",
-                        'data: {"jsonrpc":"2.0","id":2,"result":{"tools":' + __import__("json").dumps(mock_tools[:1]) + "}}",
+                        'data: {"jsonrpc":"2.0","id":1,"result":{"tools":' + __import__("json").dumps(mock_tools[:1]) + "}}",
                         "",
-                        'data: {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"LEGACY_OK"}]}}',
+                        'data: {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"LEGACY_OK"}]}}',
                         "",
                     ],
                 )
@@ -520,18 +520,27 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
 
             rpc_method = (json or {}).get("method")
             if rpc_method == "initialize":
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": (json or {}).get("id"),
+                    "result": {"serverInfo": {"name": "langchain-docs"}},
+                }
                 return _MockStreamResponse(
                     200,
                     headers={
                         "content-type": "text/event-stream",
                         "mcp-session-id": "sess-123",
                     },
-                    text='event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"langchain-docs"}}}\n\n',
+                    text="event: message\\ndata: " + __import__("json").dumps(response) + "\\n\\n",
                 )
             if rpc_method == "tools/list":
                 return _MockStreamResponse(
                     200,
-                    json_data={"jsonrpc": "2.0", "id": 10, "result": {"tools": mock_tools}},
+                    json_data={
+                        "jsonrpc": "2.0",
+                        "id": (json or {}).get("id"),
+                        "result": {"tools": mock_tools},
+                    },
                 )
             if rpc_method == "tools/call":
                 args = (json or {}).get("params", {}).get("arguments", {})
@@ -539,7 +548,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                     200,
                     json_data={
                         "jsonrpc": "2.0",
-                        "id": 3,
+                        "id": (json or {}).get("id"),
                         "result": {"content": [{"type": "text", "text": f"DOCS:{args.get('query')}"}]},
                     },
                 )
