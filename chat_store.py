@@ -2754,6 +2754,12 @@ class PostgresChatStore:
             for k, v in advanced.items():
                 if isinstance(v, str) and "••••" in v:
                     continue
+                if v is None:
+                    # Explicit null removes an optional advanced field. This is
+                    # required for credential cleanup (for example, OAuth tokens)
+                    # while preserving merge semantics for other settings.
+                    merged_adv.pop(k, None)
+                    continue
                 merged_adv[k] = v
             updates.append("advanced_json = %s")
             params.append(json.dumps(self.credential_vault.encrypt_secret_fields(merged_adv, user_id=user_id, integration=f"personal_connector:{connector_id}"), ensure_ascii=False))
