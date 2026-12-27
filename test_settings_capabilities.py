@@ -612,7 +612,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
         json={"mcp_url": "https://mcp.example.com/legacy-sse"},
     )
     assert sse_probe.status_code == 200
-    assert sse_probe.json()["reachable"] is True
+    assert sse_probe.json()["reachable"] is True, json.dumps(sse_probe.json(), sort_keys=True)
     assert len(sse_probe.json()["tools"]) == 1
 
     # Verify real call_mcp_tool works on both Streamable HTTP and Legacy SSE
