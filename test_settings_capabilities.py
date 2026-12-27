@@ -507,7 +507,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                         "event: endpoint",
                         "data: /legacy-messages?sessionId=abc",
                         "",
-                        'data: {"jsonrpc":"2.0","id":0,"result":{"serverInfo":{"name":"legacy-mcp"}}}',
+                        'data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"legacy-mcp","version":"1.0.0"}}}',
                         "",
                         'data: {"jsonrpc":"2.0","id":1,"result":{"tools":' + __import__("json").dumps(mock_tools[:1]) + "}}",
                         "",
@@ -523,7 +523,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                 response = {
                     "jsonrpc": "2.0",
                     "id": (json or {}).get("id"),
-                    "result": {"serverInfo": {"name": "langchain-docs"}},
+                    "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "langchain-docs", "version": "1.0.0"}},
                 }
                 return _MockStreamResponse(
                     200,
