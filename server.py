@@ -5636,7 +5636,7 @@ async def disconnect_personal_connector(
         except Exception:
             pass
 
-    adv.pop("oauth_tokens", None)
+    adv["oauth_tokens"] = None
     clean_headers = [
         h for h in (existing.get("headers") or [])
         if str(h.get("key", "")).strip().lower() != "authorization"
@@ -8674,7 +8674,7 @@ async def _sync_marketplace_remote_mcp(
                                     continue
                 except Exception:
                     pass
-            adv.pop("oauth_tokens", None)
+            adv["oauth_tokens"] = None
             clean_headers = [
                 h for h in (secret_conn.get("headers") or [])
                 if str(h.get("key", "")).strip().lower() != "authorization"
