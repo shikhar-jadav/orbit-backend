@@ -481,7 +481,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
 
     class FakeAsyncClient:
         legacy_sse_get_count = 0
-        legacy_sse_events: asyncio.Queue[str] | None = None
+        legacy_sse_events = None
         requests: list[tuple[str, str]] = []
 
         def __init__(self, *args, **kwargs):
