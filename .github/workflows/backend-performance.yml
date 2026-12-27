@@ -74,6 +74,6 @@ jobs:
           # faulthandler dump identifies the live Python stack after 90 seconds;
           # pytest-timeout then fails that test after 5 minutes with its traceback.
           # Durations also expose unexpectedly slow tests in successful runs.
-          python -m pytest -x -vv -rs --durations=25 \\
-            -o faulthandler_timeout=90 --timeout=300 --timeout-method=thread \\
+          python -m pytest -x -vv -rs --durations=25 \
+            -o faulthandler_timeout=90 --timeout=300 --timeout-method=thread \
             test_*.py tests
