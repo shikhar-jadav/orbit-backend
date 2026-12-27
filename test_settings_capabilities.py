@@ -505,6 +505,7 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
             return await self.send(request)
 
         def stream(self, method, url, headers=None, json=None):
+            url = str(url)
             if headers:
                 self.captured_headers.append(dict(headers))
             if url.endswith("/bad"):
@@ -574,11 +575,13 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
             return _MockStreamResponse(200, json_data={})
 
         async def post(self, url, headers=None, json=None):
+            url = str(url)
             if url.endswith("/bad"):
                 return _MockStreamResponse(404, text="Not Found", reason_phrase="Not Found")
             return _MockStreamResponse(202, text="")
 
         async def get(self, url, headers=None, timeout=None):
+            url = str(url)
             return _MockStreamResponse(404, text="Not found")
 
     monkeypatch.setattr(mcp_client.httpx, "AsyncClient", FakeAsyncClient)
