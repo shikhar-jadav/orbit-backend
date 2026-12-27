@@ -70,7 +70,7 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
         run: |
-          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \\
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
             test_settings_capabilities.py::test_personal_mcp_connectors_probe_connect_permissions_and_isolation
 
       - name: Run the complete Orbit application test suite
