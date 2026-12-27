@@ -48,7 +48,7 @@ jobs:
       - name: Install backend test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt "pytest>=8" "pytest-asyncio>=0.24"
+          python -m pip install -r requirements.txt "pytest>=8" "pytest-asyncio>=0.24" "pytest-timeout>=2.3"
 
       - name: Verify MCP adapter remains without LangGraph
         run: |
@@ -67,8 +67,13 @@ jobs:
             credential_vault.py policy_engine.py proactive_engine.py proactive_integrations.py
 
       - name: Run the complete Orbit application test suite
+        env:
+          PYTHONUNBUFFERED: "1"
         run: |
-          # Include every top-level application test module and the dedicated
-          # application tests/ directory, while excluding bundled .agents skills.
-          # Fail on the first test failure and print test names to diagnose slow/failing cases.
-          python -m pytest -x -vv -rs test_*.py tests
+          # Keep CI from silently waiting for an hour on a single test. The
+          # faulthandler dump identifies the live Python stack after 90 seconds;
+          # pytest-timeout then fails that test after 5 minutes with its traceback.
+          # Durations also expose unexpectedly slow tests in successful runs.
+          python -m pytest -x -vv -rs --durations=25 \\
+            -o faulthandler_timeout=90 --timeout=300 --timeout-method=thread \\
+            test_*.py tests
