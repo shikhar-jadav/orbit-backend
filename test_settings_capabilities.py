@@ -539,11 +539,8 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                 }
                 return _MockStreamResponse(
                     200,
-                    headers={
-                        "content-type": "text/event-stream",
-                        "mcp-session-id": "sess-123",
-                    },
-                    text="event: message\ndata: " + __import__("json").dumps(response) + "\n\n",
+                    headers={"mcp-session-id": "sess-123"},
+                    json_data=response,
                 )
             if rpc_method == "tools/list":
                 return _MockStreamResponse(
