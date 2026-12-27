@@ -87,12 +87,39 @@ class _InMemoryConnectorChatStore:
         return self._connectors.get(user_id, {}).pop(connector_id, None) is not None
 
 
-def test_oauth_state_hmac_prevents_csrf():
+def test_oauth_state_is_random_encrypted_owner_bound_and_single_use(postgres_database, monkeypatch):
+    """OAuth state is opaque, stored server-side encrypted, and consumed exactly once."""
+    from chat_store import PostgresChatStore
+
+    store = PostgresChatStore(postgres_database)
+    monkeypatch.setattr(server, "chat_store", store)
+
     state = server._generate_mcp_oauth_state("user-1", "pc-1")
-    assert server._validate_mcp_oauth_state(state, "user-1", "pc-1") is True
-    assert server._validate_mcp_oauth_state(state, "user-2", "pc-1") is False
-    assert server._validate_mcp_oauth_state(state, "user-1", "pc-2") is False
-    assert server._validate_mcp_oauth_state("mcp_tampered_nonce", "user-1", "pc-1") is False
+    second_state = server._generate_mcp_oauth_state("user-1", "pc-1")
+    assert state.startswith("mcp_")
+    assert state != second_state
+    assert "user-1" not in state
+    assert "pc-1" not in state
+
+    with pytest.raises(ValueError):
+        server._generate_mcp_oauth_state("", "pc-1")
+    with pytest.raises(ValueError):
+        server._generate_mcp_oauth_state("user-1", "")
+
+    session = {
+        "user_id": "user-1",
+        "connector_id": "pc-1",
+        "token_endpoint": "https://mcp.example.com/token",
+        "code_verifier": "pkce-verifier",
+    }
+    server._persist_mcp_oauth_session(state, session)
+
+    # A changed state cannot retrieve the server-side session.
+    assert server._consume_mcp_oauth_session(state + "-tampered") is None
+
+    # The valid state returns only the owner-bound payload once.
+    assert server._consume_mcp_oauth_session(state) == session
+    assert server._consume_mcp_oauth_session(state) is None
 
 
 def test_marketplace_e2e_lifecycle_and_user_isolation(monkeypatch):
