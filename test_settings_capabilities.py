@@ -1065,7 +1065,7 @@ def test_mcp_oauth_discovery_and_authentication(isolated_env, monkeypatch):
     state = start_data["state"]
 
     # 4. Simulate OAuth callback
-    async def fake_exchange(c, token_endpoint, code, redirect_uri, code_verifier, client_id, client_secret=None):
+    async def fake_exchange(c, token_endpoint, code, redirect_uri, code_verifier, client_id, client_secret=None, token_endpoint_auth_method=None, resource=None):
         return {"access_token": "notion_secret_token_abc123", "token_type": "Bearer"}
 
     async def fake_connect_tools(url, custom_headers=None):
