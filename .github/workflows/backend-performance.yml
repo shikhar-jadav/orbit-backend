@@ -83,6 +83,8 @@ jobs:
             tests/test_marketplace_e2e.py::test_marketplace_e2e_lifecycle_and_user_isolation
           python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
             tests/test_marketplace_e2e.py::test_agent_executes_mcp_tool_with_auto_refresh
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            tests/test_mcp_client_protocol.py::test_oauth_token_endpoint_auth_methods
 
       - name: Run the complete Orbit application test suite
         env:
