@@ -79,6 +79,8 @@ jobs:
             test_settings_capabilities.py::test_mcp_oauth_token_auto_refresh_on_401
           python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
             tests/test_marketplace_e2e.py::test_oauth_state_is_random_encrypted_owner_bound_and_single_use
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            tests/test_marketplace_e2e.py::test_marketplace_e2e_lifecycle_and_user_isolation
 
       - name: Run the complete Orbit application test suite
         env:
