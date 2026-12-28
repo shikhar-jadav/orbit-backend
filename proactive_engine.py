@@ -456,12 +456,14 @@ def parse_schedule_time(
             - next_run_iso: ISO UTC of the next execution
     """
     clean = schedule_str.strip()
-    now_local = datetime.now().astimezone()
     now_utc = datetime.now(timezone.utc)
     try:
         schedule_tz = ZoneInfo(schedule_timezone)
     except ZoneInfoNotFoundError as exc:
         raise ValueError(f"Unknown schedule time zone '{schedule_timezone}'.") from exc
+    # Naive one-time dates/times are expressed in the user's selected timezone,
+    # not the host's timezone (which may be UTC on the production worker).
+    now_local = datetime.now(schedule_tz)
 
     # 1. Standard 5-field cron expression check
     parts = clean.split()
