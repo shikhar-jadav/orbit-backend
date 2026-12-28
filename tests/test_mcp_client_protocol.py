@@ -211,7 +211,10 @@ def test_oauth_token_endpoint_auth_methods():
     assert "client_id" not in basic_payload
     assert basic_payload["grant_type"] == "authorization_code"
     assert basic_auth is not None
-    assert basic_auth.auth == ("orbit-client", "orbit-secret")
+    basic_request = httpx.Request("POST", "https://auth.test/token")
+    signed_request = next(basic_auth.auth_flow(basic_request))
+    expected_basic = base64.b64encode(b"orbit-client:orbit-secret").decode("ascii")
+    assert signed_request.headers["Authorization"] == f"Basic {expected_basic}"
 
     post_payload, post_auth = mcp_client._oauth_token_request_auth(
         payload, "orbit-client", "orbit-secret", "client_secret_post"

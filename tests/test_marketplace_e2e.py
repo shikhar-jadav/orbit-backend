@@ -20,6 +20,7 @@ import marketplace  # noqa: E402
 import mcp_client  # noqa: E402
 import mcp_tool_search  # noqa: E402
 import server  # noqa: E402
+from chat_store import PostgresChatStore  # noqa: E402
 from agent import _execute_mcp_tool_with_auto_refresh  # noqa: E402
 
 
@@ -87,20 +88,62 @@ class _InMemoryConnectorChatStore:
         return self._connectors.get(user_id, {}).pop(connector_id, None) is not None
 
 
-def test_oauth_state_hmac_prevents_csrf():
+def test_oauth_state_is_random_encrypted_owner_bound_and_single_use(postgres_database, monkeypatch):
+    """OAuth state is opaque, stored server-side encrypted, and consumed exactly once."""
+    from chat_store import PostgresChatStore
+
+    store = PostgresChatStore(postgres_database)
+    monkeypatch.setattr(server, "chat_store", store)
+
     state = server._generate_mcp_oauth_state("user-1", "pc-1")
-    assert server._validate_mcp_oauth_state(state, "user-1", "pc-1") is True
-    assert server._validate_mcp_oauth_state(state, "user-2", "pc-1") is False
-    assert server._validate_mcp_oauth_state(state, "user-1", "pc-2") is False
-    assert server._validate_mcp_oauth_state("mcp_tampered_nonce", "user-1", "pc-1") is False
+    second_state = server._generate_mcp_oauth_state("user-1", "pc-1")
+    assert state.startswith("mcp_")
+    assert state != second_state
+    assert "user-1" not in state
+    assert "pc-1" not in state
+
+    with pytest.raises(ValueError):
+        server._generate_mcp_oauth_state("", "pc-1")
+    with pytest.raises(ValueError):
+        server._generate_mcp_oauth_state("user-1", "")
+
+    session = {
+        "user_id": "user-1",
+        "connector_id": "pc-1",
+        "token_endpoint": "https://mcp.example.com/token",
+        "code_verifier": "pkce-verifier",
+    }
+    server._persist_mcp_oauth_session(state, session)
+
+    # A changed state cannot retrieve the server-side session.
+    assert server._consume_mcp_oauth_session(state + "-tampered") is None
+
+    # The valid state returns only the owner-bound payload once.
+    assert server._consume_mcp_oauth_session(state) == session
+    assert server._consume_mcp_oauth_session(state) is None
 
 
-def test_marketplace_e2e_lifecycle_and_user_isolation(monkeypatch):
-    store = _InMemoryConnectorChatStore()
+def test_marketplace_e2e_lifecycle_and_user_isolation(postgres_database, monkeypatch):
+    # OAuth start/callback now uses encrypted, durable one-time state sessions.
+    # Use the real PostgreSQL store here rather than the lightweight connector
+    # double so this marketplace lifecycle exercises the production persistence path.
+    store = PostgresChatStore(postgres_database)
     monkeypatch.setattr(server, "chat_store", store)
     monkeypatch.setattr(server, "provider_integration_store", None)
 
-    current_user_box = {"user": {"user_id": "user-a", "email": "a@orbit.test"}}
+    user_a, _ = store.create_user(
+        email="a@orbit.test", display_name="User A", password_hash="fakehash"
+    )
+    user_b, _ = store.create_user(
+        email="b@orbit.test", display_name="User B", password_hash="fakehash"
+    )
+    user_c, _ = store.create_user(
+        email="c@orbit.test", display_name="User C", password_hash="fakehash"
+    )
+    user_a_id = user_a["user_id"]
+    user_b_id = user_b["user_id"]
+    user_c_id = user_c["user_id"]
+    current_user_box = {"user": {"user_id": user_a_id, "email": "a@orbit.test"}}
     server.app.dependency_overrides[server.require_user] = lambda: current_user_box["user"]
 
     # Mock remote MCP + OAuth server
@@ -219,7 +262,7 @@ def test_marketplace_e2e_lifecycle_and_user_isolation(monkeypatch):
             }
 
         monkeypatch.setattr(mcp_client, "connect_and_list_mcp_tools", failed_probe)
-        current_user_box["user"] = {"user_id": "user-c", "email": "c@orbit.test"}
+        current_user_box["user"] = {"user_id": user_c_id, "email": "c@orbit.test"}
         timeout_res = client.post("/api/marketplace/connectors/notion/toggle", json={"enabled": True})
         assert timeout_res.status_code == 200
         assert timeout_res.json()["is_connected"] is False
@@ -236,16 +279,16 @@ def test_marketplace_e2e_lifecycle_and_user_isolation(monkeypatch):
             }
 
         monkeypatch.setattr(mcp_client, "connect_and_list_mcp_tools", auth_probe)
-        current_user_box["user"] = {"user_id": "user-b", "email": "b@orbit.test"}
+        current_user_box["user"] = {"user_id": user_b_id, "email": "b@orbit.test"}
         res_b_disc = client.post(f"/api/settings/personal-connectors/{pid}/disconnect")
         assert res_b_disc.status_code == 404
 
         # 8. Switch back to User A and disconnect via marketplace toggle -> signs out, revokes token & clears headers
-        current_user_box["user"] = {"user_id": "user-a", "email": "a@orbit.test"}
+        current_user_box["user"] = {"user_id": user_a_id, "email": "a@orbit.test"}
         res_a_disc = client.post("/api/marketplace/connectors/notion/toggle", json={"enabled": False})
         assert res_a_disc.status_code == 200
         assert res_a_disc.json()["is_connected"] is False
-        pc_after = store.get_personal_connector("user-a", pid)
+        pc_after = store.get_personal_connector(user_a_id, pid)
         assert pc_after is not None
         assert pc_after["is_connected"] is False
         assert pc_after["headers"] == []
@@ -268,7 +311,7 @@ async def test_agent_executes_mcp_tool_with_auto_refresh(monkeypatch):
             raise RuntimeError("MCP tool call failed with HTTP 401 (Unauthorized)")
         return f"ok:{tool_name}:{args.get('q')}"
 
-    async def fake_refresh(client, token_endpoint, refresh_token, client_id, client_secret=None):
+    async def fake_refresh(client, token_endpoint, refresh_token, client_id, client_secret=None, **kwargs):
         return {"access_token": "fresh-tok", "refresh_token": "fresh-ref"}
 
     monkeypatch.setattr(mcp_client, "call_mcp_tool", fake_call_mcp)

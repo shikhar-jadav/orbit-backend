@@ -2605,6 +2605,10 @@ class PostgresChatStore:
             for row in rows
         ]
 
+    def list_personal_connectors_for_user(self, user_id: str) -> list[dict[str, Any]]:
+        """List a user's connectors without exposing encrypted credential values."""
+        return self.get_personal_connectors(user_id, include_secrets=False)
+
     def get_personal_connector(
         self, user_id: str, connector_id: str, include_secrets: bool = False
     ) -> Optional[dict[str, Any]]:
@@ -2749,6 +2753,12 @@ class PostgresChatStore:
             merged_adv = dict(existing.get("advanced", {}))
             for k, v in advanced.items():
                 if isinstance(v, str) and "••••" in v:
+                    continue
+                if v is None:
+                    # Explicit null removes an optional advanced field. This is
+                    # required for credential cleanup (for example, OAuth tokens)
+                    # while preserving merge semantics for other settings.
+                    merged_adv.pop(k, None)
                     continue
                 merged_adv[k] = v
             updates.append("advanced_json = %s")

@@ -358,6 +358,7 @@ class _MockStreamResponse:
         text: str = "",
         json_data: Any = None,
         lines: list[str] | None = None,
+        event_queue: asyncio.Queue[str] | None = None,
         reason_phrase: str = "",
     ):
         self.status_code = status_code
@@ -366,6 +367,10 @@ class _MockStreamResponse:
         if json_data is not None and not text:
             text = json.dumps(json_data)
             raw_headers.setdefault("content-type", "application/json")
+        elif lines is not None and not text:
+            # httpx-sse consumes response.aiter_text(), not aiter_lines().
+            # Keep the line fixture and the underlying response body consistent.
+            text = "\n".join(lines) + "\n"
         self.headers = httpx.Headers(raw_headers)
         self._text = text
         self.text = text
@@ -376,6 +381,7 @@ class _MockStreamResponse:
         self.is_stream_consumed = False
         self._lines = lines if lines is not None else text.splitlines()
         self._cursor = 0
+        self._event_queue = event_queue
 
     async def __aenter__(self):
         return self
@@ -394,6 +400,12 @@ class _MockStreamResponse:
     async def aiter_text(self):
         self.is_stream_consumed = True
         yield self.text
+        if self._event_queue is not None:
+            # Deliver JSON-RPC responses only after the matching POST arrives.
+            while True:
+                yield await self._event_queue.get()
+        elif "text/event-stream" in self.headers.get("content-type", "").lower():
+            await asyncio.Event().wait()
 
     def json(self):
         return json.loads(self.text)
@@ -420,14 +432,24 @@ class _MockStreamResponse:
 
 
 def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolated_env, monkeypatch):
-    monkeypatch.setattr(
-        mcp_client.socket,
-        "getaddrinfo",
-        lambda host, port, family=0, type=0, proto=0, flags=0: [
-            (mcp_client.socket.AF_INET, mcp_client.socket.SOCK_STREAM,
-             mcp_client.socket.IPPROTO_TCP, "", ("93.184.216.34", port))
-        ],
-    )
+    # Do not patch socket.getaddrinfo on the shared stdlib socket module:
+    # psycopg uses that same module to reconnect during fixture teardown.
+    # Replace only mcp_client's socket reference with a narrow DNS stub.
+    real_socket = mcp_client.socket
+
+    class FakeMcpSocket:
+        AF_INET = real_socket.AF_INET
+        SOCK_STREAM = real_socket.SOCK_STREAM
+        IPPROTO_TCP = real_socket.IPPROTO_TCP
+
+        @staticmethod
+        def getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+            return [
+                (real_socket.AF_INET, real_socket.SOCK_STREAM,
+                 real_socket.IPPROTO_TCP, "", ("93.184.216.34", port))
+            ]
+
+    monkeypatch.setattr(mcp_client, "socket", FakeMcpSocket)
     client_a = TestClient(server.app)
     client_b = TestClient(server.app)
     _signup_user(client_a, "alice@example.com", "Alice")
@@ -458,6 +480,10 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
     ]
 
     class FakeAsyncClient:
+        legacy_sse_get_count = 0
+        legacy_sse_events = None
+        requests: list[tuple[str, str]] = []
+
         def __init__(self, *args, **kwargs):
             self.captured_headers: list[dict[str, str]] = []
 
@@ -493,13 +519,18 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
             return await self.send(request)
 
         def stream(self, method, url, headers=None, json=None):
+            url = str(url)
+            type(self).requests.append((str(method).upper(), url))
+            url_path = url.split("?", 1)[0].rstrip("/")
             if headers:
                 self.captured_headers.append(dict(headers))
             if url.endswith("/bad"):
                 return _MockStreamResponse(404, text="Not Found", reason_phrase="Not Found")
-            if url.endswith("/legacy-sse") and method == "POST":
+            if url_path.endswith("/legacy-sse") and str(method).upper() == "POST":
                 return _MockStreamResponse(405, text="Method Not Allowed", reason_phrase="Method Not Allowed")
-            if url.endswith("/legacy-sse") and method == "GET":
+            if url_path.endswith("/legacy-sse") and str(method).upper() == "GET":
+                type(self).legacy_sse_get_count += 1
+                type(self).legacy_sse_events = asyncio.Queue()
                 return _MockStreamResponse(
                     200,
                     headers={"content-type": "text/event-stream"},
@@ -507,31 +538,51 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                         "event: endpoint",
                         "data: /legacy-messages?sessionId=abc",
                         "",
-                        'data: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"legacy-mcp"}}}',
-                        "",
-                        'data: {"jsonrpc":"2.0","id":2,"result":{"tools":' + __import__("json").dumps(mock_tools[:1]) + "}}",
-                        "",
-                        'data: {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"LEGACY_OK"}]}}',
-                        "",
                     ],
+                    event_queue=type(self).legacy_sse_events,
                 )
-            if "/legacy-messages" in url and method == "POST":
+            if "/legacy-messages" in url_path and str(method).upper() == "POST":
+                rpc_method = (json or {}).get("method")
+                rpc_id = (json or {}).get("id")
+                if rpc_id is not None and type(self).legacy_sse_events is not None:
+                    if rpc_method == "initialize":
+                        result = {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "serverInfo": {"name": "legacy-mcp", "version": "1.0.0"},
+                        }
+                    elif rpc_method == "tools/list":
+                        result = {"tools": mock_tools[:1]}
+                    elif rpc_method == "tools/call":
+                        result = {"content": [{"type": "text", "text": "LEGACY_OK"}]}
+                    else:
+                        result = {}
+                    event = {"jsonrpc": "2.0", "id": rpc_id, "result": result}
+                    type(self).legacy_sse_events.put_nowait(
+                        "event: message\ndata: " + __import__("json").dumps(event) + "\n\n"
+                    )
                 return _MockStreamResponse(202, text="")
 
             rpc_method = (json or {}).get("method")
             if rpc_method == "initialize":
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": (json or {}).get("id"),
+                    "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "langchain-docs", "version": "1.0.0"}},
+                }
                 return _MockStreamResponse(
                     200,
-                    headers={
-                        "content-type": "text/event-stream",
-                        "mcp-session-id": "sess-123",
-                    },
-                    text='event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"langchain-docs"}}}\n\n',
+                    headers={"mcp-session-id": "sess-123"},
+                    json_data=response,
                 )
             if rpc_method == "tools/list":
                 return _MockStreamResponse(
                     200,
-                    json_data={"jsonrpc": "2.0", "id": 10, "result": {"tools": mock_tools}},
+                    json_data={
+                        "jsonrpc": "2.0",
+                        "id": (json or {}).get("id"),
+                        "result": {"tools": mock_tools},
+                    },
                 )
             if rpc_method == "tools/call":
                 args = (json or {}).get("params", {}).get("arguments", {})
@@ -539,18 +590,22 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
                     200,
                     json_data={
                         "jsonrpc": "2.0",
-                        "id": 3,
+                        "id": (json or {}).get("id"),
                         "result": {"content": [{"type": "text", "text": f"DOCS:{args.get('query')}"}]},
                     },
                 )
             return _MockStreamResponse(200, json_data={})
 
         async def post(self, url, headers=None, json=None):
+            url = str(url)
+            type(self).requests.append(("POST", url))
             if url.endswith("/bad"):
                 return _MockStreamResponse(404, text="Not Found", reason_phrase="Not Found")
             return _MockStreamResponse(202, text="")
 
         async def get(self, url, headers=None, timeout=None):
+            url = str(url)
+            type(self).requests.append(("GET", url))
             return _MockStreamResponse(404, text="Not found")
 
     monkeypatch.setattr(mcp_client.httpx, "AsyncClient", FakeAsyncClient)
@@ -584,11 +639,14 @@ def test_personal_mcp_connectors_probe_connect_permissions_and_isolation(isolate
         json={"mcp_url": "https://mcp.example.com/legacy-sse"},
     )
     assert sse_probe.status_code == 200
-    assert sse_probe.json()["reachable"] is True
+    assert sse_probe.json()["reachable"] is True, (
+        f"probe={json.dumps(sse_probe.json(), sort_keys=True)}; "
+        f"mock_requests={FakeAsyncClient.requests!r}; "
+        f"legacy_sse_get_count={FakeAsyncClient.legacy_sse_get_count}"
+    )
     assert len(sse_probe.json()["tools"]) == 1
 
     # Verify real call_mcp_tool works on both Streamable HTTP and Legacy SSE
-    import asyncio
     stream_call = asyncio.run(
         mcp_client.call_mcp_tool(
             "https://docs.langchain.com/mcp", "search_docs", {"query": "interrupts"}
@@ -1007,7 +1065,7 @@ def test_mcp_oauth_discovery_and_authentication(isolated_env, monkeypatch):
     state = start_data["state"]
 
     # 4. Simulate OAuth callback
-    async def fake_exchange(c, token_endpoint, code, redirect_uri, code_verifier, client_id, client_secret=None):
+    async def fake_exchange(c, token_endpoint, code, redirect_uri, code_verifier, client_id, client_secret=None, token_endpoint_auth_method=None, resource=None):
         return {"access_token": "notion_secret_token_abc123", "token_type": "Bearer"}
 
     async def fake_connect_tools(url, custom_headers=None):
@@ -1108,9 +1166,19 @@ async def test_chat_stream_interrupt_pause_and_resume_same_loop(isolated_env, mo
 
     from agent import ReActAgent
     test_agent = ReActAgent(provider_manager=manager, tools=[])
+    # This test calls the endpoint function directly instead of entering through
+    # FastAPI dependency/startup wiring, so provide the same initialized runtime
+    # objects that the real application has at request time.
+    monkeypatch.setattr(server, "agent", test_agent)
+    monkeypatch.setattr(server, "provider_manager", manager)
 
     active_interrupts: Dict[str, asyncio.Future] = {}
     active_interrupt_owners: Dict[str, str] = {}
+    # The HTTP resume endpoint resolves the live Future through these server-level
+    # registries. Share the same dictionaries with the direct agent stream here,
+    # just as chat_stream_endpoint does in production.
+    monkeypatch.setattr(server, "ACTIVE_CHAT_INTERRUPTS", active_interrupts)
+    monkeypatch.setattr(server, "ACTIVE_CHAT_INTERRUPT_OWNERS", active_interrupt_owners)
     events = []
     interrupt_captured = None
 
@@ -1528,7 +1596,7 @@ async def test_mcp_oauth_token_auto_refresh_on_401(isolated_env, monkeypatch):
             return "SUCCESS:Notion pages retrieved with fresh token!"
         raise RuntimeError("Unexpected token: " + auth)
 
-    async def fake_refresh_token(client, token_endpoint, refresh_token, client_id, client_secret=None):
+    async def fake_refresh_token(client, token_endpoint, refresh_token, client_id, client_secret=None, token_endpoint_auth_method=None, resource=None):
         call_count["refreshes"] += 1
         assert refresh_token == "valid_refresh_token_xyz"
         return {

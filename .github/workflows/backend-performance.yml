@@ -48,7 +48,7 @@ jobs:
       - name: Install backend test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt "pytest>=8" "pytest-asyncio>=0.24"
+          python -m pip install -r requirements.txt "pytest>=8" "pytest-asyncio>=0.24" "pytest-timeout>=2.3"
 
       - name: Verify MCP adapter remains without LangGraph
         run: |
@@ -66,9 +66,34 @@ jobs:
             memory_store.py mcp_client.py qdrant_vector.py chat_store.py task_engine.py \
             credential_vault.py policy_engine.py proactive_engine.py proactive_integrations.py
 
-      - name: Run the complete Orbit application test suite
+      - name: Run focused MCP and interrupt-resume regressions
+        env:
+          PYTHONUNBUFFERED: "1"
         run: |
-          # Include every top-level application test module and the dedicated
-          # application tests/ directory, while excluding bundled .agents skills.
-          # Fail on the first test failure and print test names to diagnose slow/failing cases.
-          python -m pytest -x -vv -rs test_*.py tests
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            test_settings_capabilities.py::test_personal_mcp_connectors_probe_connect_permissions_and_isolation
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            test_settings_capabilities.py::test_chat_stream_interrupt_pause_and_resume_same_loop
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            test_settings_capabilities.py::test_mcp_oauth_discovery_and_authentication \
+            test_settings_capabilities.py::test_mcp_oauth_token_auto_refresh_on_401
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            tests/test_marketplace_e2e.py::test_oauth_state_is_random_encrypted_owner_bound_and_single_use
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            tests/test_marketplace_e2e.py::test_marketplace_e2e_lifecycle_and_user_isolation
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            tests/test_marketplace_e2e.py::test_agent_executes_mcp_tool_with_auto_refresh
+          python -m pytest -x -vv -rs --timeout=120 --timeout-method=thread \
+            tests/test_mcp_client_protocol.py::test_oauth_token_endpoint_auth_methods
+
+      - name: Run the complete Orbit application test suite
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          # Keep CI from silently waiting for an hour on a single test. The
+          # faulthandler dump identifies the live Python stack after 90 seconds;
+          # pytest-timeout then fails that test after 5 minutes with its traceback.
+          # Durations also expose unexpectedly slow tests in successful runs.
+          python -m pytest -x -vv -rs --durations=25 \
+            -o faulthandler_timeout=90 --timeout=300 --timeout-method=thread \
+            test_*.py tests
