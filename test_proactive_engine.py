@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import pytest
@@ -55,6 +56,33 @@ def test_parse_schedule_cron_uses_requested_timezone():
 
     assert next_run.astimezone(ZoneInfo("Asia/Kolkata")).hour == 9
     assert next_run.astimezone(ZoneInfo("Asia/Kolkata")).minute == 30
+
+
+def test_parse_schedule_naive_datetime_uses_requested_timezone(monkeypatch):
+    # GitHub Actions and many production containers run in UTC. A naive
+    # user-entered clock time must still be interpreted in the requested zone.
+    if not hasattr(time, "tzset"):
+        pytest.skip("Changing the process timezone requires time.tzset().")
+
+    previous_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "UTC"
+    time.tzset()
+    try:
+        result = parse_schedule_time("2030-06-15 9:00 AM", "Asia/Kolkata")
+        target = datetime.fromisoformat(result["target_time"])
+        local_target = target.astimezone(ZoneInfo("Asia/Kolkata"))
+
+        assert local_target.year == 2030
+        assert local_target.month == 6
+        assert local_target.day == 15
+        assert local_target.hour == 9
+        assert local_target.minute == 0
+    finally:
+        if previous_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous_tz
+        time.tzset()
 
 
 def test_store_crud():
