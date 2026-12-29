@@ -7,7 +7,6 @@ import uuid
 from uuid import uuid4
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Iterator, Optional, Dict, List
 
 from database import PostgresDatabase
@@ -385,32 +384,6 @@ class PostgresChatStore:
                     "spec": spec,
                     "created_at": row["created_at"],
                 })
-            # Workspace scans are only needed to reconstruct legacy tool events.
-            # The fast history API sets include_extras=False, so do not touch the
-            # filesystem on the chat's critical loading path.
-            workspace_files: dict[str, Path] = {}
-            workspace_file_pattern = None
-            if include_extras:
-                workspace_dir = Path("data/workspaces") / thread_id
-                if workspace_dir.is_dir():
-                    workspace_files = {
-                        entry.name.casefold(): entry
-                        for entry in workspace_dir.iterdir()
-                        if entry.is_file() and entry.name != "__pycache__"
-                    }
-                workspace_file_pattern = (
-                    re.compile(
-                        r"\b(?:"
-                        + "|".join(
-                            re.escape(name)
-                            for name in sorted(workspace_files, key=len, reverse=True)
-                        )
-                        + r")\b",
-                        re.IGNORECASE,
-                    )
-                    if workspace_files
-                    else None
-                )
             loaded_messages = []
             messages_to_backfill: list[tuple[str, str, int]] = []
             latest_user_id: Optional[int] = None
@@ -444,34 +417,7 @@ class PostgresChatStore:
                     # Smart fallback for historical assistant messages created before persistence
                     if include_extras and not message["tools"] and not message["parts"]:
                         synthesized_tools: list[dict[str, Any]] = []
-                        # 1. Check workspace files mentioned in content
-                        if workspace_file_pattern:
-                            matched_names = {
-                                match.group().casefold()
-                                for match in workspace_file_pattern.finditer(message["content"])
-                            }
-                            for matched_name in matched_names:
-                                fpath = workspace_files[matched_name]
-                                fname = fpath.name
-                                if fname == "app.py" and "app.py" not in message["content"]:
-                                    continue
-                                try:
-                                    size_bytes = fpath.stat().st_size
-                                except OSError:
-                                    size_bytes = 0
-                                synthesized_tools.append({
-                                    "id": f"hist-file-{message['id']}-{fname}",
-                                    "name": "write_workspace_file",
-                                    "args": {"file_path": fname},
-                                    "output": json.dumps({
-                                        "status": "written",
-                                        "file_path": fname,
-                                        "size_bytes": size_bytes,
-                                        "message": f"Successfully wrote {size_bytes} bytes to {fname}",
-                                    }),
-                                    "status": "done",
-                                })
-                        # 2. Check artifacts for this turn
+                        # Reconstruct artifact events from authoritative Neon rows.
                         if matching_user is not None:
                             for art in thread_artifacts:
                                 if art.get("turn_id") == matching_user:
