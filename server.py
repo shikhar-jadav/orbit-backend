@@ -451,11 +451,8 @@ def _cleanup_stale_unattached_uploads(older_than_hours: int = 24) -> int:
                     )
                 try:
                     from attachment_rag import delete_attachment_chunks
-                    q_store = getattr(memory_store, "qdrant_vector", None) if memory_store else None
                     delete_attachment_chunks(
-                        thread_id=thread_id,
-                        attachment_id=attachment_id,
-                        qdrant_store=q_store,
+                        thread_id=thread_id, attachment_id=attachment_id, database=database,
                     )
                 except Exception:
                     logging.getLogger("orbit.attachments").exception(
@@ -565,14 +562,6 @@ async def lifespan(app_instance: FastAPI):
     start_workspace_watcher()
     GMAIL_WATCH_RENEWAL_TASK = asyncio.create_task(_gmail_watch_renewal_loop())
 
-    # Qdrant is an optional acceleration layer. Warm it after the app can
-    # accept requests so the remote connection cannot delay auth/history APIs.
-    qdrant_init_task = None
-    if memory_store is not None:
-        qdrant_init_task = asyncio.create_task(
-            asyncio.to_thread(memory_store.initialize_qdrant)
-        )
-
     if task_engine:
         task_engine.start()
         print("[INIT] Started DurableExecutionEngine background worker.")
@@ -583,11 +572,6 @@ async def lifespan(app_instance: FastAPI):
     yield
 
     stop_workspace_watcher()
-    if qdrant_init_task is not None:
-        try:
-            await qdrant_init_task
-        except Exception as qdrant_err:
-            print(f"[SHUTDOWN] Qdrant warmup ended with an error: {qdrant_err}")
     if GMAIL_WATCH_RENEWAL_TASK:
         GMAIL_WATCH_RENEWAL_TASK.cancel()
         try:
@@ -1699,15 +1683,10 @@ async def upload_attachment(
                 )
                 if c.page_content.strip()
             ]
-            q_store = getattr(memory_store, "qdrant_vector", None) if memory_store else None
             await asyncio.to_thread(
-                index_attachment_chunks,
-                thread_id=thread_id,
-                attachment_id=attachment_id,
-                user_id=current_user["user_id"],
-                filename=filename,
-                chunks=doc_chunks,
-                qdrant_store=q_store,
+                index_attachment_chunks, thread_id=thread_id, attachment_id=attachment_id,
+                user_id=current_user["user_id"], filename=filename, chunks=doc_chunks,
+                database=database,
             )
         except Exception as rag_err:
             print(f"[Upload] Warning: attachment RAG indexing skipped: {rag_err}")
@@ -1748,12 +1727,9 @@ async def delete_attachment_file(
         )
     try:
         from attachment_rag import delete_attachment_chunks
-        q_store = getattr(memory_store, "qdrant_vector", None) if memory_store else None
         await asyncio.to_thread(
-            delete_attachment_chunks,
-            thread_id=thread_id,
-            attachment_id=attachment_id,
-            qdrant_store=q_store,
+            delete_attachment_chunks, thread_id=thread_id, attachment_id=attachment_id,
+            database=database,
         )
     except Exception:
         logging.getLogger("orbit.attachments").exception(
@@ -1819,15 +1795,11 @@ def build_attachment_input(attachments: list[dict[str, Any]], message: str) -> A
                 )
                 chunk_texts = [chunk.page_content for chunk in chunks if chunk.page_content.strip()]
                 if len(extracted_text) > LARGE_ATTACHMENT_RAG_THRESHOLD_CHARS and chunk_texts:
-                    q_store = getattr(memory_store, "qdrant_vector", None) if memory_store else None
                     excerpt = retrieve_relevant_chunks(
-                        query=message,
-                        filename=filename,
-                        chunks=chunk_texts,
+                        query=message, filename=filename, chunks=chunk_texts,
                         thread_id=attachment.get("thread_id"),
                         attachment_id=attachment.get("attachment_id"),
-                        max_chars=remaining_context,
-                        qdrant_store=q_store,
+                        max_chars=remaining_context, database=database,
                     )
                     text_parts.append(excerpt)
                 else:

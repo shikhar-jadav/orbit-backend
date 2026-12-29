@@ -1,8 +1,8 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
-from attachment_rag import index_attachment_chunks, retrieve_relevant_chunks
+from attachment_rag import index_attachment_chunks, retrieve_relevant_chunks, delete_attachment_chunks
 
 
 class AttachmentRagTests(unittest.TestCase):
@@ -26,53 +26,42 @@ class AttachmentRagTests(unittest.TestCase):
         self.assertIn("Kubernetes cluster autoscale", res)
         self.assertNotIn("Marketing campaigns", res)
 
-    def test_qdrant_semantic_rag_index_and_retrieve(self):
-        class FakeVec:
-            def __init__(self, values):
-                self._values = values
+    def test_pgvector_index_and_retrieve(self):
+        fake_store = MagicMock()
+        fake_store.upsert_many.return_value = 3
+        fake_store.search.return_value = [{"chunk_index": 2, "content": "target"}]
+        chunks = ["Intro chunk", "Filler chunk", "Target semantic chunk"]
+        with patch("pgvector_store.PgVectorStore", return_value=fake_store):
+            count = index_attachment_chunks(
+                thread_id="t-1", attachment_id="a-1", user_id="u-1",
+                filename="big.pdf", chunks=chunks, database=object(),
+            )
+            self.assertEqual(count, 3)
+            self.assertEqual(fake_store.upsert_many.call_count, 1)
+            records = fake_store.upsert_many.call_args.args[0]
+            self.assertEqual(records[0]["record_type"], "attachment")
+            self.assertEqual(records[0]["source_id"], "t-1:a-1")
 
-            def tolist(self):
-                return self._values
-
-        fake_client = MagicMock()
-        fake_client.get_collections.return_value = SimpleNamespace(collections=[])
-        fake_client.query_points.return_value = SimpleNamespace(
-            points=[SimpleNamespace(payload={"chunk_index": 2})]
-        )
-
-        fake_embedder = MagicMock()
-        fake_embedder.embed.side_effect = lambda texts: [FakeVec([0.1, 0.2, 0.3]) for _ in texts]
-
-        fake_qdrant = MagicMock()
-        fake_qdrant.supports_semantic_search = True
-        fake_qdrant.vector_name = "fast-all-minilm-l6-v2"
-        fake_qdrant.client = fake_client
-        fake_qdrant._get_embedder.return_value = fake_embedder
-        fake_qdrant.embed_text.return_value = [0.1, 0.2, 0.3]
-
-        chunks = ["Intro chunk", "Filler chunk", "Target Qdrant semantic chunk"]
-        count = index_attachment_chunks(
-            thread_id="t-1",
-            attachment_id="a-1",
-            user_id="u-1",
-            filename="big.pdf",
-            chunks=chunks,
-            qdrant_store=fake_qdrant,
-        )
-        self.assertEqual(count, 3)
-        fake_client.upsert.assert_called_once()
-
-        res = retrieve_relevant_chunks(
-            query="find target",
-            filename="big.pdf",
-            chunks=chunks,
-            thread_id="t-1",
-            attachment_id="a-1",
-            limit=2,
-            qdrant_store=fake_qdrant,
-        )
+            res = retrieve_relevant_chunks(
+                query="find target", filename="big.pdf", chunks=chunks,
+                thread_id="t-1", attachment_id="a-1", limit=2,
+                database=object(),
+            )
         self.assertIn("semantic RAG", res)
-        self.assertIn("Target Qdrant semantic chunk", res)
+        self.assertIn("Target semantic chunk", res)
+        fake_store.search.assert_called_once()
+
+    def test_delete_removes_only_attachment_vector_records(self):
+        fake_store = MagicMock()
+        fake_store.delete.return_value = 4
+        with patch("pgvector_store.PgVectorStore", return_value=fake_store):
+            deleted = delete_attachment_chunks(
+                thread_id="thread-1", attachment_id="attachment-1", database=object()
+            )
+        self.assertTrue(deleted)
+        fake_store.delete.assert_called_once_with(
+            record_type="attachment", source_id="thread-1:attachment-1"
+        )
 
 
 if __name__ == "__main__":

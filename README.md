@@ -8,7 +8,7 @@ FastAPI backend for Orbit's AI chat, independent Bots, MCP connectors, workspace
 - **MCP:** `langchain-mcp-adapters` and the MCP client provide remote tool discovery and execution. LangGraph is not part of the runtime.
 - **API:** FastAPI and Uvicorn in `server.py`.
 - **Persistence:** Neon-compatible PostgreSQL with versioned SQL migrations.
-- **Memory:** PostgreSQL-backed memory with optional Qdrant vector retrieval and optional Upstash Redis caching.
+- **Memory:** PostgreSQL-backed memory with optional Neon pgvector semantic retrieval and optional Upstash Redis caching.
 - **Background execution:** Python task and proactive engines; optional QStash delivery for durable scheduled dispatch.
 - **Files:** local temporary workspace cache plus optional S3-compatible object storage for durable uploads and workspaces.
 - **Security:** user-scoped sessions, encrypted integration credentials, approval gates, and audit records.
