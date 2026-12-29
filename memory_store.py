@@ -46,7 +46,7 @@ class MemoryItem:
 
 
 class MemoryStoreManager:
-    """PostgreSQL-backed memory with optional Qdrant semantic search."""
+    """PostgreSQL-backed memory with Neon pgvector semantic search."""
 
     def __init__(
         self,
@@ -62,46 +62,17 @@ class MemoryStoreManager:
         self._memory: Dict[Tuple[Tuple[str, ...], str], MemoryItem] = {}
         self._memory_lock = Lock()
 
-        self._qdrant_vector = None
-        self._qdrant_init_attempted = False
-        self._qdrant_init_lock = Lock()
+        self._pgvector = None
         self._agent_context_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._agent_context_cache_lock = Lock()
 
         if database is not None:
             self._init_postgres(database)
-
-    @property
-    def qdrant_vector(self):
-        return self.initialize_qdrant()
-
-    @qdrant_vector.setter
-    def qdrant_vector(self, value):
-        self._qdrant_vector = value
-        self._qdrant_init_attempted = True
-
-    def initialize_qdrant(self):
-        """Connect to Qdrant lazily so remote startup does not delay API readiness."""
-        if self._qdrant_init_attempted:
-            return self._qdrant_vector
-        with self._qdrant_init_lock:
-            if self._qdrant_init_attempted:
-                return self._qdrant_vector
-            self._qdrant_init_attempted = True
             try:
-                from qdrant_vector import QdrantVectorStore
-
-                vector_store = QdrantVectorStore()
-                self._qdrant_vector = vector_store if vector_store.is_ready else None
-                if self._qdrant_vector is not None:
-                    logger.info(
-                        "Connected to Qdrant Cloud vector store (%s).",
-                        self._qdrant_vector.collection_name,
-                    )
+                from pgvector_store import PgVectorStore
+                self._pgvector = PgVectorStore(database)
             except Exception as exc:
-                logger.warning("Qdrant unavailable; using PostgreSQL/keyword memory search: %s", exc)
-                self._qdrant_vector = None
-        return self._qdrant_vector
+                logger.warning("Neon pgvector memory index unavailable: %s", exc)
 
     def _init_postgres(self, database: PostgresDatabase) -> None:
         """Create Orbit's native memory table and fail startup if PostgreSQL is unavailable."""
@@ -187,30 +158,22 @@ class MemoryStoreManager:
                 )
         self._invalidate_agent_context_cache(namespace)
         try:
-            vector = self.qdrant_vector
-            if vector and vector.supports_semantic_search and value:
+            if self._pgvector and value:
                 mem_type = namespace[1] if len(namespace) > 1 else "fact"
                 text_value = (
-                    value.get("fact")
-                    or value.get("rule")
-                    or value.get("task")
-                    or value.get("content")
-                    or value.get("solution_steps")
-                    or value.get("value")
-                    or json.dumps(value, ensure_ascii=False)
+                    value.get("fact") or value.get("rule") or value.get("task")
+                    or value.get("content") or value.get("solution_steps")
+                    or value.get("value") or json.dumps(value, ensure_ascii=False)
                 ) if isinstance(value, dict) else str(value)
                 if text_value:
-                    vector.upsert_memory(
-                        key=memory_key,
-                        text=str(text_value),
+                    self._pgvector.upsert(
+                        record_id=f"memory:{'/'.join(namespace)}:{memory_key}",
                         user_id=namespace[0] if namespace else "default_user",
-                        namespace=namespace,
-                        memory_type=mem_type,
-                        category=value.get("category", "general") if isinstance(value, dict) else "general",
-                        extra_metadata=value if isinstance(value, dict) else {},
+                        namespace=namespace, record_type="memory", source_id=memory_key,
+                        content=str(text_value), metadata={"memory_type": mem_type, **(value if isinstance(value, dict) else {})},
                     )
         except Exception as exc:
-            logger.debug("Qdrant sync put skipped: %s", exc)
+            logger.debug("pgvector memory upsert skipped: %s", exc)
 
     def get_item(self, namespace: Tuple[str, ...], key: str) -> Optional[MemoryItem]:
         namespace = self._normalize_namespace(namespace)
@@ -240,11 +203,10 @@ class MemoryStoreManager:
                 self._memory.pop((namespace, str(key)), None)
         self._invalidate_agent_context_cache(namespace)
         try:
-            vector = self.qdrant_vector
-            if vector and vector.is_ready:
-                vector.delete_memory(str(key), namespace[0] if namespace else "default_user", namespace)
+            if self._pgvector:
+                self._pgvector.delete(record_type="memory", source_id=str(key), user_id=namespace[0] if namespace else "default_user")
         except Exception as exc:
-            logger.debug("Qdrant sync delete skipped: %s", exc)
+            logger.debug("pgvector memory delete skipped: %s", exc)
 
     def delete_namespace_prefix(self, namespace_prefix: Tuple[str, ...]) -> int:
         """Delete all memory items beneath a namespace prefix, including vector copies."""
@@ -279,13 +241,12 @@ class MemoryStoreManager:
                 if namespace:
                     self._agent_context_cache.pop(namespace[0], None)
 
-        vector = self.qdrant_vector
-        if vector and getattr(vector, "is_ready", False):
+        if self._pgvector:
             for namespace, key in items:
                 try:
-                    vector.delete_memory(key, namespace[0] if namespace else "default_user", namespace)
+                    self._pgvector.delete(record_type="memory", source_id=str(key), user_id=namespace[0] if namespace else "default_user")
                 except Exception as exc:
-                    logger.warning("Could not remove deleted Bot memory %s from Qdrant: %s", key, exc)
+                    logger.warning("Could not remove deleted Bot memory %s from pgvector: %s", key, exc)
         return len(items)
 
     @staticmethod
@@ -306,27 +267,23 @@ class MemoryStoreManager:
         safe_limit = max(1, min(int(limit), 500))
         safe_offset = max(0, int(offset))
 
-        if query:
+        if query and self._pgvector:
             try:
-                vector = self.qdrant_vector
-                if vector and vector.supports_semantic_search:
-                    hits = vector.search_memories(
-                        query=query,
-                        user_id=namespace_prefix[0] if namespace_prefix else None,
-                        namespace=namespace_prefix,
-                        memory_type=namespace_prefix[1] if len(namespace_prefix) > 1 else None,
-                        limit=safe_limit,
-                    )
-                    matched = []
-                    for hit in hits or []:
-                        hit_key = hit.get("key")
-                        item = self.get_item(namespace_prefix, str(hit_key)) if hit_key else None
-                        if item:
-                            matched.append(item)
-                    if matched:
-                        return matched[:safe_limit]
+                hits = self._pgvector.search(
+                    query=query, record_type="memory",
+                    user_id=namespace_prefix[0] if namespace_prefix else None,
+                    namespace_prefix=namespace_prefix, limit=safe_limit,
+                )
+                matched = []
+                for hit in hits or []:
+                    hit_key = hit.get("source_id")
+                    item = self.get_item(namespace_prefix, str(hit_key)) if hit_key else None
+                    if item:
+                        matched.append(item)
+                if matched:
+                    return matched[:safe_limit]
             except Exception as exc:
-                logger.warning("Qdrant search fallback: %s", exc)
+                logger.warning("pgvector memory search fallback: %s", exc)
 
         if self._is_postgres and self._dedicated_conn is not None:
             conditions = []
