@@ -63,7 +63,7 @@ jobs:
         run: |
           python -m py_compile \
             server.py agent.py main.py event_streaming.py bot_store.py bot_group_runtime.py test_server.py \
-            memory_store.py mcp_client.py qdrant_vector.py chat_store.py task_engine.py \
+            memory_store.py pgvector_store.py attachment_rag.py mcp_client.py chat_store.py task_engine.py \
             credential_vault.py policy_engine.py proactive_engine.py proactive_integrations.py
 
       - name: Run focused MCP and interrupt-resume regressions
