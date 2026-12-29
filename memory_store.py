@@ -169,8 +169,10 @@ class MemoryStoreManager:
                     self._pgvector.upsert(
                         record_id=f"memory:{'/'.join(namespace)}:{memory_key}",
                         user_id=namespace[0] if namespace else "default_user",
-                        namespace=namespace, record_type="memory", source_id=memory_key,
-                        content=str(text_value), metadata={"memory_type": mem_type, **(value if isinstance(value, dict) else {})},
+                        namespace=namespace, record_type="memory",
+                        source_id=f"{'/'.join(namespace)}::{memory_key}", chunk_index=0,
+                        content=str(text_value),
+                        metadata={"memory_key": memory_key, "memory_type": mem_type, **(value if isinstance(value, dict) else {})},
                     )
         except Exception as exc:
             logger.debug("pgvector memory upsert skipped: %s", exc)
@@ -204,7 +206,7 @@ class MemoryStoreManager:
         self._invalidate_agent_context_cache(namespace)
         try:
             if self._pgvector:
-                self._pgvector.delete(record_type="memory", source_id=str(key), user_id=namespace[0] if namespace else "default_user")
+                self._pgvector.delete(record_type="memory", source_id=f"{'/'.join(namespace)}::{key}", user_id=namespace[0] if namespace else "default_user")
         except Exception as exc:
             logger.debug("pgvector memory delete skipped: %s", exc)
 
@@ -244,7 +246,7 @@ class MemoryStoreManager:
         if self._pgvector:
             for namespace, key in items:
                 try:
-                    self._pgvector.delete(record_type="memory", source_id=str(key), user_id=namespace[0] if namespace else "default_user")
+                    self._pgvector.delete(record_type="memory", source_id=f"{'/'.join(namespace)}::{key}", user_id=namespace[0] if namespace else "default_user")
                 except Exception as exc:
                     logger.warning("Could not remove deleted Bot memory %s from pgvector: %s", key, exc)
         return len(items)
@@ -276,7 +278,7 @@ class MemoryStoreManager:
                 )
                 matched = []
                 for hit in hits or []:
-                    hit_key = hit.get("source_id")
+                    hit_key = (hit.get("metadata") or {}).get("memory_key")
                     item = self.get_item(namespace_prefix, str(hit_key)) if hit_key else None
                     if item:
                         matched.append(item)
