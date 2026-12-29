@@ -1,4 +1,4 @@
--- Neon-native semantic index for memory and attachment RAG, replacing Qdrant.
+-- Neon-native semantic index for memory and attachment RAG.
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE TABLE IF NOT EXISTS orbit_vector_records (
     id TEXT PRIMARY KEY,
