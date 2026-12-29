@@ -150,7 +150,6 @@ load_dotenv(BASE_DIR / ".env", override=True)
 STATIC_DIR = BASE_DIR / "static"
 INDEX_FILE = STATIC_DIR / "index.html"
 FRONTEND_DIST_DIR = BASE_DIR / "frontend" / "dist"
-UPLOADS_DIR = BASE_DIR / "data" / "uploads"
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 MAX_ATTACHMENT_COUNT = 10
 MAX_THREAD_ATTACHMENT_BYTES = 25 * 1024 * 1024
@@ -1754,12 +1753,14 @@ async def get_attachment_file(
     content: Optional[bytes] = None
     try:
         content = _get_object_storage().get_bytes(object_key)
-    except Exception:
-        fallback_path = UPLOADS_DIR / Path(object_key).name
-        if fallback_path.exists():
-            content = fallback_path.read_bytes()
-        elif (UPLOADS_DIR / object_key).exists():
-            content = (UPLOADS_DIR / object_key).read_bytes()
+    except Exception as storage_error:
+        logging.getLogger("orbit.attachments").exception(
+            "Could not retrieve attachment object %s from Tigris", object_key
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Attachment storage is temporarily unavailable.",
+        ) from storage_error
     if content is None:
         raise HTTPException(status_code=404, detail="Attachment file not found.")
 
@@ -1824,17 +1825,14 @@ def build_attachment_input(attachments: list[dict[str, Any]], message: str) -> A
                 content = None
                 try:
                     content = _get_object_storage().get_bytes(object_key)
-                except Exception:
-                    fallback_path = UPLOADS_DIR / Path(object_key).name
-                    if fallback_path.exists():
-                        content = fallback_path.read_bytes()
-                    elif (UPLOADS_DIR / object_key).exists():
-                        content = (UPLOADS_DIR / object_key).read_bytes()
-                    else:
-                        raise HTTPException(
-                            status_code=500,
-                            detail=f"Could not retrieve stored file {filename}.",
-                        )
+                except Exception as storage_error:
+                    logging.getLogger("orbit.attachments").exception(
+                        "Could not retrieve attachment object %s from Tigris", object_key
+                    )
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Attachment storage is temporarily unavailable.",
+                    ) from storage_error
                 safe_name = Path(filename).name
                 att_id = attachment.get("attachment_id", uuid4().hex)
                 file_path = Path(temp_dir) / f"{att_id}-{safe_name}"
