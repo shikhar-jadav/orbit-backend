@@ -279,7 +279,8 @@ class MemoryStoreManager:
                 matched = []
                 for hit in hits or []:
                     hit_key = (hit.get("metadata") or {}).get("memory_key")
-                    item = self.get_item(namespace_prefix, str(hit_key)) if hit_key else None
+                    hit_namespace = tuple(hit.get("namespace") or namespace_prefix)
+                    item = self.get_item(hit_namespace, str(hit_key)) if hit_key else None
                     if item:
                         matched.append(item)
                 if matched:
