@@ -27,7 +27,6 @@ class PgVectorStore:
         if self._schema_ready:
             return
         with self.database.connection() as conn:
-            conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS orbit_vector_records (
                     id TEXT PRIMARY KEY,
