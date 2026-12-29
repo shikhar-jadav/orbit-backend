@@ -21,8 +21,11 @@ class PgVectorStore:
         self.database = database
         self._embedder = None
         self._embedding_init_attempted = False
+        self._schema_ready = False
 
     def ensure_schema(self) -> None:
+        if self._schema_ready:
+            return
         with self.database.connection() as conn:
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             conn.execute("""
@@ -43,6 +46,7 @@ class PgVectorStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_orbit_vector_namespace ON orbit_vector_records USING GIN(namespace)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_orbit_vector_source ON orbit_vector_records(record_type, source_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_orbit_vector_user ON orbit_vector_records(user_id, record_type)")
+        self._schema_ready = True
 
     @property
     def embedder(self):
@@ -95,11 +99,36 @@ class PgVectorStore:
         return True
 
     def upsert_many(self, records: list[dict]) -> int:
-        count = 0
-        for item in records:
-            if self.upsert(**item):
-                count += 1
-        return count
+        if not records:
+            return 0
+        embedder = self.embedder
+        if embedder is None:
+            return 0
+        try:
+            vectors = list(embedder.embed([str(item["content"]) for item in records]))
+        except Exception:
+            logger.exception("Batch embedding failed")
+            return 0
+        if len(vectors) != len(records):
+            logger.error("Embedding batch returned %s vectors for %s records", len(vectors), len(records))
+            return 0
+        self.ensure_schema()
+        with self.database.connection() as conn:
+            for item, vector in zip(records, vectors):
+                conn.execute("""
+                    INSERT INTO orbit_vector_records
+                        (id,user_id,namespace,record_type,source_id,chunk_index,content,metadata,embedding)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s::vector)
+                    ON CONFLICT (record_type,source_id,chunk_index) DO UPDATE SET
+                        user_id=EXCLUDED.user_id, namespace=EXCLUDED.namespace,
+                        content=EXCLUDED.content, metadata=EXCLUDED.metadata,
+                        embedding=EXCLUDED.embedding, created_at=now()
+                """, (item["record_id"], str(item.get("user_id") or ""),
+                      list(item.get("namespace") or []), item["record_type"],
+                      item["source_id"], item.get("chunk_index"), item["content"],
+                      json.dumps(item.get("metadata") or {}),
+                      self._vector_literal(vector.tolist())))
+        return len(records)
 
     def search(
         self, *, query: str, record_type: str, limit: int = 8,
