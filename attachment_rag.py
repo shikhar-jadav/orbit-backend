@@ -153,37 +153,17 @@ def retrieve_relevant_chunks(
 
 
 def delete_attachment_chunks(
-    *, thread_id: str, attachment_id: str, qdrant_store: Optional[Any] = None
+    *, thread_id: str, attachment_id: str, database: Any = None
 ) -> bool:
-    """Remove all semantic chunks belonging to one uploaded attachment."""
-    if not _ensure_attachments_collection(qdrant_store):
+    """Remove all semantic chunks for one attachment from Neon pgvector."""
+    if database is None:
         return False
     try:
-        from qdrant_client import models
-
-        qdrant_store.client.delete(
-            collection_name=ATTACHMENTS_COLLECTION_NAME,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(
-                    must=[
-                        models.FieldCondition(
-                            key="thread_id",
-                            match=models.MatchValue(value=str(thread_id)),
-                        ),
-                        models.FieldCondition(
-                            key="attachment_id",
-                            match=models.MatchValue(value=str(attachment_id)),
-                        ),
-                    ]
-                )
-            ),
-            wait=True,
+        from pgvector_store import PgVectorStore
+        PgVectorStore(database).delete(
+            record_type="attachment", source_id=f"{thread_id}:{attachment_id}"
         )
         return True
     except Exception as exc:
-        logger.warning(
-            "[AttachmentRAG] Failed to delete chunks for attachment %s: %s",
-            attachment_id,
-            exc,
-        )
+        logger.warning("Failed to delete pgvector chunks for attachment %s: %s", attachment_id, exc)
         return False
