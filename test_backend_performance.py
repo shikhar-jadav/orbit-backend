@@ -5,33 +5,31 @@ import httpx
 
 import mcp_client
 from memory_store import MemoryStoreManager
-from qdrant_vector import QdrantVectorStore
+from pgvector_store import PgVectorStore
 
 
-def test_qdrant_semantics_are_skipped_without_fastembed(monkeypatch):
-    store = object.__new__(QdrantVectorStore)
-    store._is_ready = True
-    store.client = object()
-    monkeypatch.setattr("qdrant_vector._FASTEMBED_AVAILABLE", False)
-    monkeypatch.setattr(
-        store,
-        "embed_text",
-        lambda _text: (_ for _ in ()).throw(AssertionError("embed_text should not run")),
-    )
+def test_pgvector_semantics_are_skipped_without_fastembed():
+    store = object.__new__(PgVectorStore)
+    store.database = object()
+    store._embedding_init_attempted = True
+    store._embedder = None
+    store._schema_ready = False
 
-    assert store.supports_semantic_search is False
-    assert store.search_memories("hello") == []
-    assert store.upsert_memory(
-        key="key",
-        text="hello",
+    assert store.embed("hello") is None
+    assert store.search(query="hello", record_type="memory") == []
+    assert store.upsert(
+        record_id="key",
         user_id="user",
         namespace=("user", "memories"),
+        record_type="memory",
+        source_id="user/memories::key",
+        content="hello",
     ) is False
+    assert store.upsert_many([]) == 0
 
 
 def test_agent_context_cache_is_reused_and_invalidated():
     store = MemoryStoreManager(database=None)
-    store.qdrant_vector = None
     calls = {"memories": 0, "preferences": 0, "instructions": 0}
 
     def memories(_user_id, limit=10):
