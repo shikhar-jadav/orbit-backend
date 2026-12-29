@@ -27,7 +27,7 @@ class PostgresDatabase:
         if schema is not None and not re.fullmatch(r"[a-z][a-z0-9_]*", schema):
             raise ValueError("PostgreSQL schema names must be lowercase identifiers.")
         self.connection_options = (
-            f"-c search_path={schema}" if schema is not None else None
+            f"-c search_path={schema},public" if schema is not None else None
         )
         pool_kwargs = {"row_factory": dict_row}
         if self.connection_options:
