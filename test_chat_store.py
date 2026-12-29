@@ -373,45 +373,43 @@ class TestPostgresChatStore(unittest.TestCase):
         self.assertEqual(len(loaded_assistant["variants"][0]["tools"]), 1)
         self.assertEqual(len(loaded_assistant["variants"][0]["parts"]), 2)
 
-    def test_historical_assistant_message_fallback_synthesizes_tools(self):
+    def test_historical_assistant_message_fallback_uses_persisted_artifacts_only(self):
         thread = self.store.create_thread()
         tid = thread["thread_id"]
-        # Create workspace file for this thread
-        ws_dir = Path("data/workspaces") / tid
-        ws_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            (ws_dir / "essay.md").write_text("# AI Essay\nContent", encoding="utf-8")
 
-            # Insert historical message directly with NULL tools_json and parts_json
-            self.store.add_message(tid, "user", "create essay.md")
-            self.store.add_message(
-                tid,
-                "assistant",
-                "The essay on Artificial Intelligence has been successfully saved to essay.md.",
-            )
+        user_message = self.store.add_message(tid, "user", "create an essay artifact")
+        self.store.add_message(
+            tid,
+            "assistant",
+            "The essay has been saved as an artifact.",
+        )
+        self.store.add_artifact(
+            tid,
+            title="AI Essay",
+            artifact_type="document",
+            content="# AI Essay\nContent",
+            language="markdown",
+            turn_id=user_message["id"],
+        )
 
-            # get_thread should detect essay.md in the message and workspace, and synthesize tools and parts
-            with patch.object(
-                Path,
-                "read_text",
-                side_effect=AssertionError("history load read workspace file"),
-            ):
-                loaded = self.store.get_thread(tid)
-            loaded_assistant = next(m for m in loaded["messages"] if m["role"] == "assistant")
-            self.assertEqual(len(loaded_assistant["tools"]), 1)
-            self.assertEqual(loaded_assistant["tools"][0]["name"], "write_workspace_file")
-            self.assertEqual(loaded_assistant["tools"][0]["args"]["file_path"], "essay.md")
-            synthesized_output = json.loads(loaded_assistant["tools"][0]["output"])
-            self.assertEqual(
-                synthesized_output["size_bytes"],
-                len("# AI Essay\nContent".encode("utf-8")),
-            )
-            self.assertEqual(len(loaded_assistant["parts"]), 2)
-            self.assertEqual(loaded_assistant["parts"][0]["type"], "tool")
-            self.assertEqual(loaded_assistant["parts"][1]["type"], "text")
-        finally:
-            import shutil
-            shutil.rmtree(ws_dir, ignore_errors=True)
+        # History reconstruction must use Neon rows, never the old local workspace directory.
+        with patch.object(
+            Path,
+            "read_text",
+            side_effect=AssertionError("history load read a local workspace file"),
+        ):
+            loaded = self.store.get_thread(tid)
+
+        loaded_assistant = next(m for m in loaded["messages"] if m["role"] == "assistant")
+        self.assertEqual(len(loaded_assistant["tools"]), 1)
+        self.assertEqual(loaded_assistant["tools"][0]["name"], "create_artifact")
+        self.assertEqual(loaded_assistant["tools"][0]["args"]["title"], "AI Essay")
+        synthesized_output = json.loads(loaded_assistant["tools"][0]["output"])
+        self.assertEqual(synthesized_output["content"], "# AI Essay\nContent")
+        self.assertEqual(len(loaded_assistant["parts"]), 2)
+        self.assertEqual(loaded_assistant["parts"][0]["type"], "tool")
+        self.assertEqual(loaded_assistant["parts"][1]["type"], "text")
+
 
 
 if __name__ == "__main__":
