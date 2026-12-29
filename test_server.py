@@ -510,7 +510,6 @@ class TestConversationVersionEndpoints(unittest.IsolatedAsyncioTestCase):
 class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.original_store = server.chat_store
-        self.original_uploads_dir = server.UPLOADS_DIR
         self.original_agent = server.agent
         self.original_manager = server.provider_manager
         self.original_object_storage = server.object_storage
@@ -525,7 +524,6 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         root = Path(self.temp_dir.name)
         server.chat_store = PostgresChatStore(self.test_database.database)
-        server.UPLOADS_DIR = root / "uploads"
         self.test_user, self.thread = _make_isolated_user_and_thread(server.chat_store)
 
         class StubAgent:
@@ -555,7 +553,6 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         server.chat_store = self.original_store
-        server.UPLOADS_DIR = self.original_uploads_dir
         server.agent = self.original_agent
         server.provider_manager = self.original_manager
         server.object_storage = self.original_object_storage
@@ -748,9 +745,7 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
         )
 
         image_bytes = b"\x89PNG\r\n\x1a\nimage"
-        server.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        image_path = server.UPLOADS_DIR / "image.png"
-        image_path.write_bytes(image_bytes)
+        self.test_object_storage.put_bytes("image.png", image_bytes, "image/png")
         model_input = server.build_attachment_input(
             [
                 {
@@ -774,7 +769,7 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(model_input[1]["mime_type"], "image/png")
         from imageio_ffmpeg import get_ffmpeg_exe
 
-        convertible_path = server.UPLOADS_DIR / "converted.png"
+        convertible_path = Path(self.temp_dir.name) / "converted.png"
         image_result = subprocess.run(
             [
                 get_ffmpeg_exe(),
@@ -870,7 +865,6 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_audio_and_video_are_passed_as_langchain_multimodal_blocks(self):
-        server.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
         audio_stream = BytesIO()
         with wave.open(audio_stream, "wb") as audio_file:
             audio_file.setnchannels(1)
@@ -878,7 +872,7 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
             audio_file.setframerate(8000)
             audio_file.writeframes(b"\x00\x00" * 800)
         audio_bytes = audio_stream.getvalue()
-        (server.UPLOADS_DIR / "voice.wav").write_bytes(audio_bytes)
+        self.test_object_storage.put_bytes("voice.wav", audio_bytes, "audio/wav")
         audio_input = server.build_attachment_input(
             [
                 {
@@ -898,7 +892,7 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
 
         from imageio_ffmpeg import get_ffmpeg_exe
 
-        video_path = server.UPLOADS_DIR / "clip.mp4"
+        video_path = Path(self.temp_dir.name) / "clip.mp4"
         result = subprocess.run(
             [
                 get_ffmpeg_exe(),
@@ -927,6 +921,7 @@ class TestAttachmentEndpoints(unittest.IsolatedAsyncioTestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.test_object_storage.put_bytes(video_path.name, video_path.read_bytes(), "video/mp4")
         video_input = server.build_attachment_input(
             [
                 {
