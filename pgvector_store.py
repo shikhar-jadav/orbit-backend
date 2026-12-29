@@ -19,7 +19,7 @@ class PgVectorStore:
 
     def __init__(self, database: Any):
         self.database = database
-        self._embeddings = None
+        self._embedder = None
         self._embedding_init_attempted = False
 
     def ensure_schema(self) -> None:
@@ -45,27 +45,26 @@ class PgVectorStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_orbit_vector_user ON orbit_vector_records(user_id, record_type)")
 
     @property
-    def embeddings(self):
+    def embedder(self):
         if self._embedding_init_attempted:
-            return self._embeddings
+            return self._embedder
         self._embedding_init_attempted = True
         try:
-            from embedding_manager import RotatingEmbeddings
-            client = RotatingEmbeddings()
-            if client.manager.is_configured:
-                self._embeddings = client
+            from fastembed import TextEmbedding
+            self._embedder = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
         except Exception as exc:
-            logger.info("Semantic embeddings unavailable; lexical fallback active: %s", exc)
-        return self._embeddings
+            logger.warning("Local FastEmbed model unavailable; lexical RAG fallback active: %s", exc)
+        return self._embedder
 
     def embed(self, text: str) -> Optional[list[float]]:
-        client = self.embeddings
-        if client is None or not text.strip():
+        embedder = self.embedder
+        if embedder is None or not text.strip():
             return None
         try:
-            return [float(v) for v in client.embed_query(text)]
+            vectors = list(embedder.embed([text]))
+            return [float(v) for v in vectors[0].tolist()] if vectors else None
         except Exception:
-            logger.exception("Embedding request failed")
+            logger.exception("Local embedding failed")
             return None
 
     @staticmethod
