@@ -16,3 +16,6 @@ CREATE TABLE IF NOT EXISTS orbit_vector_records (
 CREATE INDEX IF NOT EXISTS idx_orbit_vector_namespace ON orbit_vector_records USING GIN(namespace);
 CREATE INDEX IF NOT EXISTS idx_orbit_vector_source ON orbit_vector_records(record_type, source_id);
 CREATE INDEX IF NOT EXISTS idx_orbit_vector_user ON orbit_vector_records(user_id, record_type);
+
+CREATE INDEX IF NOT EXISTS idx_orbit_vector_embedding_hnsw
+    ON orbit_vector_records USING hnsw (embedding vector_cosine_ops);
