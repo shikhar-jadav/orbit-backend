@@ -18,7 +18,7 @@ FastAPI backend for Orbit's AI chat, independent Bots, MCP connectors, workspace
 - Python 3.11
 - PostgreSQL 14+ (Neon is supported)
 - At least one OpenAI-compatible model provider
-- Optional services: S3-compatible object storage, Qdrant, Upstash Redis, Upstash QStash, Tavily, and provider OAuth applications
+- Optional services: S3-compatible object storage, local FastEmbed embeddings for Neon pgvector, Upstash Redis, Upstash QStash, Tavily, and provider OAuth applications
 
 ## Local development
 
