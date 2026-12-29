@@ -45,7 +45,7 @@ class AttachmentRagTests(unittest.TestCase):
             res = retrieve_relevant_chunks(
                 query="find target", filename="big.pdf", chunks=chunks,
                 thread_id="t-1", attachment_id="a-1", limit=2,
-                qdrant_store=None, database=object(),
+                database=object(),
             )
         self.assertIn("semantic RAG", res)
         self.assertIn("Target semantic chunk", res)
