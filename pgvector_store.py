@@ -35,7 +35,7 @@ class PgVectorStore:
                     chunk_index INTEGER,
                     content TEXT NOT NULL,
                     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    embedding vector NOT NULL,
+                    embedding vector(384) NOT NULL,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                     UNIQUE (record_type, source_id, chunk_index)
                 )
